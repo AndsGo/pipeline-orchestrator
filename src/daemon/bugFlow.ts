@@ -6,6 +6,7 @@ import { PLUGIN_DIR } from '../config.js';
 import { engineFor } from '../engine/index.js';
 import { isClosure, listTickets, readEvents, type PipelineEvent } from '../events.js';
 import { bugActionCard, resolvedCard, type CardAction } from '../feishu/card.js';
+import { cleanDisplayTitle, sanitizeUserDisplayText } from '../followup.js';
 import { dataDir } from '../paths.js';
 import { chatIdOf, rootIdOf, type ChatRef } from '../ports.js';
 import { mentionedProject, nextTicketId, resolveProject } from '../projects.js';
@@ -103,7 +104,7 @@ async function initializeBugOnce(ctx: DaemonContext, original: BugRecord): Promi
       bug = applyBugAction(bug.id, bug.revision, { type: 'supplement', raw: '原消息附件已持久保存', evidenceRefs: refs, requestId: `initial-attachments:${bug.id}` }, bug.requester);
     }
     if (!bug.rootId && bug.chatId) {
-      const root = await ctx.port.openThread?.(bug.chatId, `🐞 ${bug.id} ${bug.raw.slice(0, 120)}\n问题、修复与验证在此话题继续。`);
+      const root = await ctx.port.openThread?.(bug.chatId, `🐞 ${bug.id} ${cleanDisplayTitle(bug.raw, 100)}\n问题、修复与验证在此话题继续。`);
       if (!root) throw new Error('Bug话题尚未建立，请稍后重试');
       const current = readBug(bug.id)!;
       bug = applyBugAction(current.id, current.revision, { type: 'bind-thread', chatId: bug.chatId, rootId: root }, 'system:bug');
@@ -155,12 +156,13 @@ export async function handleBug(ctx: DaemonContext, text: string, actor: string,
     const attachmentRequestId = metadata.messageId ? `message:${metadata.messageId}:attachments` : undefined;
     const storedAttachments = attachmentRequestId ? bug.history.find(entry => entry.action.requestId === attachmentRequestId)?.action : undefined;
     const refs = storedAttachments && 'evidenceRefs' in storedAttachments ? storedAttachments.evidenceRefs ?? [] : retainAttachments(bug.id, metadata.attachments ?? []);
+    const cleanSupplement = sanitizeUserDisplayText(text);
     if (refs.length && action && !storedAttachments) {
-      bug = applyBugAction(bug.id, bug.revision, { type: 'supplement', raw: text, evidenceRefs: refs, ...(attachmentRequestId ? { requestId: attachmentRequestId } : {}) }, actor);
+      bug = applyBugAction(bug.id, bug.revision, { type: 'supplement', raw: cleanSupplement, evidenceRefs: refs, ...(attachmentRequestId ? { requestId: attachmentRequestId } : {}) }, actor);
     }
     if (typeof action === 'string') enqueueBugRequest({ id: bug.id, expectedRevision: bug.revision, requestId: metadata.messageId ? messageRequestId(chatId, metadata.messageId) : randomUUID(), by: actor, operation: action });
     else {
-      const complete = action ?? { type: 'supplement' as const, raw: text, evidenceRefs: [] };
+      const complete = action ?? { type: 'supplement' as const, raw: cleanSupplement, evidenceRefs: [] };
       const withAttachments = 'evidenceRefs' in complete ? { ...complete, evidenceRefs: [...(complete.evidenceRefs ?? []), ...refs] } : complete;
       bug = applyBugAction(bug.id, bug.revision, { ...withAttachments, ...(metadata.messageId ? { requestId: `message:${metadata.messageId}` } : {}) }, actor);
       await syncBugCard(ctx, bug);
@@ -180,7 +182,9 @@ export async function handleBug(ctx: DaemonContext, text: string, actor: string,
   if (!project) return;
   const existing = metadata.messageId ? listBugs().find(item => item.messageId === metadata.messageId && item.chatId === chatId) : null;
   if (existing) { await syncBugCard(ctx, await initializeBug(ctx, existing)); return; }
-  bug = createBug({ project: project.alias, repo: project.repo, requester: actor, raw: text, chatId,
+  const cleanRaw = sanitizeUserDisplayText(text);
+  const cleanTitle = cleanDisplayTitle(text, 100);
+  bug = createBug({ project: project.alias, repo: project.repo, requester: actor, raw: cleanRaw, title: cleanTitle, chatId,
     ...(rootId && !th?.ticket && !th?.req && !th?.bug ? { rootId } : {}), ...(metadata.messageId ? { messageId: metadata.messageId } : {}),
     ...(metadata.reportedAt ? { reportedAt: metadata.reportedAt } : {}), evidenceRefs: [] }, actor);
   saveInitialization(bug.id, { attachments: metadata.attachments ?? [] });

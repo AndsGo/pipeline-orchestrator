@@ -17,6 +17,10 @@ export interface OutputDraft {
   materialRevision?: number;
   sourceRef?: string;
   override?: OutputLevel;
+  sheetUrl?: string;
+  sheetNote?: string;
+  escalatable?: boolean;
+  escalatedTo?: string;
 }
 export interface OutputRecord extends OutputDraft {
   id: string;
@@ -39,6 +43,10 @@ function validateDraft(draft: OutputDraft): void {
     || (draft.repo !== undefined && (typeof draft.repo !== 'string' || !path.isAbsolute(draft.repo)))
     || (draft.override !== undefined && !OUTPUT_LEVELS.includes(draft.override))
     || (draft.materialRevision !== undefined && (!Number.isSafeInteger(draft.materialRevision) || draft.materialRevision < 0))
+    || (draft.sheetUrl !== undefined && (typeof draft.sheetUrl !== 'string' || !/^https?:\/\/\S+$/.test(draft.sheetUrl.trim())))
+    || (draft.sheetNote !== undefined && (typeof draft.sheetNote !== 'string' || !draft.sheetNote.trim()))
+    || (draft.escalatable !== undefined && typeof draft.escalatable !== 'boolean')
+    || (draft.escalatedTo !== undefined && (typeof draft.escalatedTo !== 'string' || !draft.escalatedTo.trim()))
     || ['project', 'sourceRef'].some(key => draft[key as 'project' | 'sourceRef'] !== undefined && typeof draft[key as 'project' | 'sourceRef'] !== 'string')) throw new OutputRecordError('回复记录内容不合法');
 }
 
@@ -91,12 +99,68 @@ export function bindOutputMessage(id: string, messageId: string): OutputRecord {
   });
 }
 
-export function renderOutput(record: OutputRecord, level: OutputLevel = record.level): string {
+export function attachOutputSheet(id: string, sheetUrl: string, sheetNote?: string): OutputRecord {
+  if (!validId(id) || typeof sheetUrl !== 'string' || !/^https?:\/\/\S+$/.test(sheetUrl.trim())) throw new OutputRecordError('在线表链接不合法');
+  if (sheetNote !== undefined && (typeof sheetNote !== 'string' || !sheetNote.trim())) throw new OutputRecordError('在线表说明不合法');
+  const file = path.join(directory(), `${id}.json`);
+  if (!fs.existsSync(file)) throw new OutputRecordError('回复记录不存在');
+  return withOutputLock(`${file}.lock`, () => {
+    const record = readOutputRecord(id);
+    if (!record) throw new OutputRecordError('回复记录不存在');
+    const next: OutputRecord = { ...record, sheetUrl: sheetUrl.trim(), ...(sheetNote ? { sheetNote: sheetNote.trim() } : {}) };
+    writeOutputJson(file, next);
+    return next;
+  });
+}
+
+export function markOutputEscalated(id: string, targetLabel: string): OutputRecord {
+  if (!validId(id) || typeof targetLabel !== 'string' || !targetLabel.trim()) throw new OutputRecordError('转单标识不合法');
+  const file = path.join(directory(), `${id}.json`);
+  if (!fs.existsSync(file)) throw new OutputRecordError('回复记录不存在');
+  return withOutputLock(`${file}.lock`, () => {
+    const record = readOutputRecord(id);
+    if (!record) throw new OutputRecordError('回复记录不存在');
+    if (record.escalatedTo) return record;
+    const next: OutputRecord = { ...record, escalatedTo: targetLabel.trim() };
+    writeOutputJson(file, next);
+    return next;
+  });
+}
+
+export const CONCISE_ANSWER_MAX_ITEMS = 2;
+
+export function hasExpandableOutput(record: OutputRecord): boolean {
   const hasSummary = !!record.summary?.trim();
-  const sections = [`**${record.title}**`, hasSummary ? record.summary : '未提供结构化摘要，以下为原始输出'];
+  if (!hasSummary) return false;
+  if (record.detail && record.detail !== record.summary) return true;
+  if (record.evidence.length > 0) return true;
+  if (record.stage === 'answer' && (record.risks.length > CONCISE_ANSWER_MAX_ITEMS || record.actions.length > CONCISE_ANSWER_MAX_ITEMS)) return true;
+  return false;
+}
+
+export interface RenderOutputOptions {
+  /** 飞书卡片已在 header 显示标题时可传 false，避免正文首行重复标题。 */
+  includeTitle?: boolean;
+}
+
+function renderListSection(heading: string, items: string[], limit: number | null, hiddenLabel: string): string {
+  const visible = limit !== null && items.length > limit ? items.slice(0, limit) : items;
+  const hidden = items.length - visible.length;
+  const lines = visible.map(item => `- ${item}`);
+  if (hidden > 0) lines.push(`_其余 ${hidden} ${hiddenLabel}已折叠，点「展开依据」查看_`);
+  return `**${heading}**\n${lines.join('\n')}`;
+}
+
+export function renderOutput(record: OutputRecord, level: OutputLevel = record.level, opts?: RenderOutputOptions): string {
+  const hasSummary = !!record.summary?.trim();
+  const sections: string[] = [];
+  if (opts?.includeTitle ?? true) sections.push(`**${record.title}**`);
+  sections.push(hasSummary ? record.summary : '未提供结构化摘要，以下为原始输出');
   if ((!hasSummary || level === 'professional') && record.detail && record.detail !== record.summary) sections.push(record.detail);
-  if (record.risks.length) sections.push(`**风险与限制**\n${record.risks.map(item => `- ${item}`).join('\n')}`);
-  if (record.actions.length) sections.push(`**下一步**\n${record.actions.map(item => `- ${item}`).join('\n')}`);
+  // 仅在普通问答（/run）的简洁视图折叠超出上限的风险与待办；审批确认/需求/交付保留全量。
+  const limit = hasSummary && level === 'concise' && record.stage === 'answer' ? CONCISE_ANSWER_MAX_ITEMS : null;
+  if (record.risks.length) sections.push(renderListSection('风险与限制', record.risks, limit, '条风险与提醒'));
+  if (record.actions.length) sections.push(renderListSection('下一步', record.actions, limit, '项待办'));
   if (level === 'professional' && record.evidence.length) sections.push(`**依据**\n${record.evidence.map(item => `- ${item}`).join('\n')}`);
   return sections.join('\n\n');
 }

@@ -80,7 +80,8 @@ export const ENV_GROUPS: EnvGroup[] = [
   {
     name: '流水线',
     keys: [
-      { key: 'PIPELINE_CLASSIFY_MODEL', desc: '意图识别模型' },
+      { key: 'PIPELINE_DEFAULT_ROUTE', desc: '自然语言路由模式（默认 run：面向业务零分类直达 /run 诊断；填 classify 切回 17 意图模型分类）' },
+      { key: 'PIPELINE_CLASSIFY_MODEL', desc: '意图识别模型（仅 PIPELINE_DEFAULT_ROUTE=classify 时启用）' },
       { key: 'PIPELINE_RUN_MODEL', desc: '/run 单次执行模型' },
       { key: 'PIPELINE_RUN_BUDGET', desc: '/run 单次预算（美元）' },
       { key: 'PIPELINE_MAX_CONCURRENCY', desc: '并发闸门（默认 2）', restart: 'daemon' },
@@ -126,6 +127,14 @@ export const ENV_GROUPS: EnvGroup[] = [
     keys: [
       { key: 'PREVIEW_BASE_URL', desc: '飞书卡片里结果预览的外链前缀（web 服务地址，如 http://10.0.x.x:8377）' },
       { key: 'CONSOLE_TOKEN', desc: '控制台访问口令（至少 8 位；不配则 web 服务不挂控制台）', secret: true, restart: 'web' },
+    ],
+  },
+  {
+    name: '项目快捷任务（高频 /run 固化）',
+    keys: [
+      { key: 'PIPELINE_SHORTCUTS', desc: '快捷任务热开关（留空全部启用；填 off 全部关闭退回大模型；填 off:项目/任务id 单独停用）' },
+      { key: 'PIPELINE_SHORTCUTS_SCHEDULE', desc: '定时播报热覆盖（留空按各项目 shortcuts.json 执行；填 off 全部暂停；或 项目/任务id=09:30,17:00）' },
+      { key: 'PIPELINE_SHORTCUTS_CHAT_MAP', desc: '定时播报目标群覆盖（JSON，如 {"odoo-product/shop-quota-sync":"oc_xxx"}）' },
     ],
   },
 ];

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { onEvent, readEvents, type PipelineEvent } from '../events.js';
 import { activeTermsOnly, filterTermsByProject, matchTerms, readTermsFile, renderTermsBrief, writeGlossaryFile } from '../glossary.js';
 import { recordHits } from '../hits.js';
-import { activeOnly, filterByProject, keywords, readKnowledgeFile, scoreEntry, selectHints, writeHints } from '../knowledge.js';
+import { activeOnly, filterByProject, filterForBusinessRun, keywords, readKnowledgeFile, scoreEntry, selectHints, writeHints } from '../knowledge.js';
 import { dataDir } from '../paths.js';
 import { loadProjects } from '../projects.js';
 import { readSnapshot } from '../ticket.js';
@@ -120,15 +120,23 @@ export async function prefetchKnowledgeHints(
  * 给没有工单目录的场景用：单次执行 /run、以后的 MR 评审等。
  * 命中不到相关条目就返回空串——简单问题不该被无关经验噪音干扰。
  */
-export async function fetchKnowledgeBrief(query: string, project?: string, limit = 6): Promise<string> {
+export async function fetchKnowledgeBrief(
+  query: string,
+  project?: string,
+  limit = 6,
+  opts?: { businessAudience?: boolean },
+): Promise<string> {
   const board = BitableBoard.fromEnv();
   if (!board || process.env.PIPELINE_HINTS_OFF) return '';
   try {
     const all = await board.listKnowledge();
     const words = keywords(query);
-    const hits = filterByProject(activeOnly(all), project)
+    const basePool = filterByProject(activeOnly(all), project);
+    const pool = opts?.businessAudience ? filterForBusinessRun(basePool) : basePool;
+    const minScore = opts?.businessAudience ? 2 : 1;
+    const hits = pool
       .map((e) => ({ e, s: scoreEntry(e, words) }))
-      .filter((x) => x.s > 0)
+      .filter((x) => x.s >= minScore)
       .sort((a, b) => b.s - a.s)
       .slice(0, limit)
       .map((x) => x.e);

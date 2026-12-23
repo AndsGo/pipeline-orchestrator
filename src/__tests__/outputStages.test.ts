@@ -109,6 +109,7 @@ describe('intake and delivery actual output paths', () => {
 describe('output handoff and topic storage', () => {
   it('validates optional internal handoff while returning only business material', () => {
     expect(parseOutputResponse(JSON.stringify({ ...response, internalHandoff: 'tool=db, args=internal-only' }))).toEqual(response);
+    expect(parseOutputResponse(JSON.stringify({ ...response, internalHandoff: { tool: 'db', blocked: ['ALD030713'] } }))).toEqual(response);
     expect(parseOutputResponse(JSON.stringify({ ...response, internalHandoff: [] }))).toBeNull();
     const prompt = composeOutputInstructions();
     expect(prompt).toContain('internalHandoff');

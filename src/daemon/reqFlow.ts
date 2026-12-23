@@ -5,6 +5,7 @@ import { PLUGIN_DIR } from '../config.js';
 import { projectReq } from '../bitable/reqSync.js';
 import { isClosure, listTickets, readEvents, type PipelineEvent } from '../events.js';
 import { DROPPED } from '../feishu/port.js';
+import { cleanDisplayTitle, sanitizeUserDisplayText } from '../followup.js';
 import { type ChatRef, chatIdOf, rootIdOf } from '../ports.js';
 import { describeProjects, mentionedProject, nextTicketId, projectOfTicket, resolveProject, type Project } from '../projects.js';
 import {
@@ -88,9 +89,9 @@ export async function startReq(ctx: DaemonContext, text: string, sender: string,
     return;
   }
   // 话题里开需求：就用这个话题，已有的会话接着用（前面聊的都算访谈材料）；主线开需求：发一条根消息，访谈进它的话题
-  let r = createReq({ project: project.alias, requester: sender, chatId, rootId: rootId ?? '', raw: text });
+  let r = createReq({ project: project.alias, requester: sender, chatId, rootId: rootId ?? '', raw: sanitizeUserDisplayText(text) });
   if (!rootId) {
-    const root = await port.openThread?.(chatId, `📝 ${r.id} 需求梳理：${text.slice(0, 120)}\n（我会在这条消息的话题里跟你把需求聊清楚；聊完你确认、负责人排期后自动建工单）`);
+    const root = await port.openThread?.(chatId, `📝 ${r.id} 需求梳理：${cleanDisplayTitle(text, 100)}\n（我会在这条消息的话题里跟你把需求聊清楚；聊完你确认、负责人排期后自动建工单）`);
     if (!root) {
       saveReq({ ...r, status: '不做', note: '开话题失败' });
       await port.notify('需求', '开需求话题失败，请稍后重试。', chat);
@@ -108,13 +109,15 @@ export async function startReq(ctx: DaemonContext, text: string, sender: string,
   await ctx.execAdhoc(project, text, prompt, [], prev ? prev.chain + 1 : 0, { chat: threadOf(r), resumeSessionId: prev?.sessionId, prev });
 }
 
-/** 访谈里的续轮（execAdhoc 拼提示词时调）：第 3 轮起逼出说明 */
-export function reqNudgeFor(rootId: string | undefined): string {
+/** 访谈里的系统与技能提示（execAdhoc 拼提示词时调）：首轮 core 已带 composeInterviewPrompt 时避免双倍重复拼接；第 3 轮起逼出说明 */
+export function reqNudgeFor(rootId: string | undefined, opts?: { skipInterviewPrompt?: boolean }): string {
   const req = rootId ? getThread(rootId)?.req : undefined;
   const r = req ? readReq(req) : null;
   if (!r || (r.status !== '梳理中' && r.status !== '待确认')) return '';
   const skill = path.join(PLUGIN_DIR, 'skills', 'pipeline-intake', 'SKILL.md');
-  return `\n\n${composeInterviewPrompt(r, { openReqs: listReqs().filter(o => OPEN_STATUSES.includes(o.status)) })}${roundNudge(r)}\n${fs.existsSync(skill) ? fs.readFileSync(skill, 'utf-8') : ''}`;
+  const skillBody = fs.existsSync(skill) ? fs.readFileSync(skill, 'utf-8') : '';
+  const interview = opts?.skipInterviewPrompt ? '' : composeInterviewPrompt(r, { openReqs: listReqs().filter((o) => OPEN_STATUSES.includes(o.status)) });
+  return `\n\n${interview}${roundNudge(r)}${skillBody ? `\n${skillBody}` : ''}`;
 }
 
 export function requirementForThread(rootId: string | undefined): Requirement | null {

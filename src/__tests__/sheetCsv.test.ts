@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { colLetter, coverRange, diffRanges, IMAGE_PLACEHOLDER, linkifyCells, parseCsv, planAssets, rectangular, sheetFileName, splitRows, toCsv, trimEmpty } from '../sheetCsv.js';
+import { MAX_EXPORT_SHEETS, selectSheetsForExport, type Worksheet } from '../feishu/sheet.js';
 
 describe('sheetCsv：在线表 ↔ CSV 往返', () => {
   it('parse：引号包裹的逗号/换行/双引号，CRLF，BOM，尾行无换行', () => {
@@ -85,5 +86,18 @@ describe('splitRows：单次写入按 4000 行切（2026-09-14 真机：15,594 �
     expect(offset.map((p) => p.range)).toEqual(['C10:D11', 'C12:D12']);
     const small = { range: 'A1:B3', values: [['1', '2']] };
     expect(splitRows(small, 4000)).toEqual([small]);
+  });
+
+  it('selectSheetsForExport：超过上限时只取首尾最近页，保留中间历史页不动', () => {
+    const sheets: Worksheet[] = Array.from({ length: 10 }, (_, i) => ({
+      id: `s${i}`,
+      title: i === 9 ? 'Sheet1' : `2026121${9 - i}`,
+      rows: 100,
+      cols: 10,
+    }));
+    expect(selectSheetsForExport(sheets.slice(0, 3), MAX_EXPORT_SHEETS).selected).toHaveLength(3);
+    const { selected, skippedTitles } = selectSheetsForExport(sheets, MAX_EXPORT_SHEETS);
+    expect(selected.map((s) => s.title)).toEqual(['20261219', '20261218', '20261211', 'Sheet1']);
+    expect(skippedTitles).toHaveLength(6);
   });
 });

@@ -83,6 +83,20 @@ export function filterByProject(all: KnowledgeEntry[], project?: string): Knowle
   });
 }
 
+const RND_PROCESS_RULE_RE = /\b(?:30-review|40-acceptance|20-plan|10-prd|00-intake|90-retro|95-delivery|worktree|git\s+diff)\b|评审的[『「]?独立性|前序\s*BLOCK|验收检查单|验收阶段|未合并分支|PRD\s*中任何具体访问地址/i;
+
+/**
+ * 面向非技术业务人员的日常 /run 查库与排障：过滤掉纯研发工单阶段纪律（如评审独立性、验收检查单、worktree 比较端），
+ * 只保留领域/数据/系统踩坑与项目常识，避免 2000+ 字符研发流程规则冲淡单点快查提示词。
+ */
+export function filterForBusinessRun(all: KnowledgeEntry[]): KnowledgeEntry[] {
+  return all.filter((e) => {
+    if (e.scope === '流程' || e.kind === '流程改进') return false;
+    if (RND_PROCESS_RULE_RE.test(`${e.title} ${e.tags.join(' ')}`)) return false;
+    return true;
+  });
+}
+
 /** 选出要提示的条目：先按项目过滤，再按相关性取前 limit 条 */
 export function selectHints(all: KnowledgeEntry[], requirement: string, limit = 12, project?: string): KnowledgeEntry[] {
   const pool = filterByProject(all, project);

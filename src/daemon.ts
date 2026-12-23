@@ -39,7 +39,9 @@ import { readReq, REQ_RE } from './requirements.js';
 import { runTicket } from './ticketRunner.js';
 import { allocateWorkspace } from './workspace.js';
 import { handleBugCard, onBugTicketEvent, recoverBugs, startBugTicker } from './daemon/bugFlow.js';
+import { handleOutputEscalation, isDefaultRunRouteEnabled, routeBusinessMessage } from './daemon/businessRoute.js';
 import { readBug } from './bugs.js';
+import { findMatchingShortcut, startShortcutsScheduler } from './shortcuts.js';
 
 const projects = loadProjects();
 if (!projects.length) {
@@ -264,108 +266,139 @@ async function handleMessage(m: IncomingMessage, th: ThreadRec | null): Promise<
         return;
       }
     }
+  } else if (isDefaultRunRouteEnabled()) {
+    const outcome = routeBusinessMessage({
+      text: m.text,
+      chatId: m.chatId,
+      rootId: m.rootId,
+      inThread: m.inThread,
+      quotedMessageId: m.quotedMessageId,
+      attachments: m.attachments,
+      th,
+      projects,
+      defaultProject: cfg.defaultProject,
+      mainChatId: MAIN_CHAT,
+    });
+    if (outcome.kind === 'guide') {
+      log(`确定性路由：能力引导（${outcome.project?.alias ?? '默认'}）`);
+      await port.notify(outcome.project?.alias ?? '助手', outcome.message, origin);
+      return;
+    }
+    cmd = outcome.command;
+    log(`确定性路由：${cmd.kind}（${outcome.reason}）`);
   } else if (th?.bug || isClearBugReport(m.text)) {
     cmd = { kind: 'bug', project: th?.project, text: m.text };
   } else {
-    // The ingress gate has already verified that this message explicitly @bot.
-    // 工单话题里只看这张单的现场；带上的「最近一次 /run」也只认话题自己的会话（群指针是主线兜底）
-    const contexts = th?.ticket ? ticketContexts().filter((c) => c.ticket === th.ticket) : ticketContexts();
-    const lastRun = th ? (th.run ?? null) : readLastRunFor(m.chatId);
-    const classifyProject = (th?.ticket ? projectOf(th.ticket) : null)
-      ?? resolveProject(projects, th?.project ?? lastRun?.project)
-      ?? mentionedProject(projects, m.text)?.project
-      ?? projects.find(p => p.chatId === m.chatId && m.chatId !== MAIN_CHAT)
-      ?? resolveProject(projects, cfg.defaultProject);
-    const { command, confidence, error, missingTicket } = await classifyCommand(m.text, contexts, classifyProject?.repo, undefined, lastRun);
-    cmd = command;
-    // 识别服务炸了 ≠ 没听懂：前者回"重发一次"，后者才是"我不明白你的意思"
-    if (error) {
-      log(`意图识别失败：${error}`);
-      await port.notify(
-        '指令',
-        /执行配置检查失败/.test(error)
-          ? `${error.slice(0, 200)}。本条请求尚未执行，请在配置验证通过后重新发送。`
-          : `识别服务异常：${error.slice(0, 120)}\n请稍后重试。`,
-        origin,
-      );
-      return;
-    }
-    const namedTicket = (cmd as { ticket?: string }).ticket;
-    log(`意图识别：${cmd.kind}（把握 ${(confidence * 100).toFixed(0)}%）${namedTicket ? ` → ${namedTicket}` : ''}`);
-
-    // 听懂了但缺工单号：工单话题里不用问——话题就是工单（设计稿 §3.4 第 2 条）；主线才问一句
-    if (missingTicket && th?.ticket) {
-      cmd = { kind: missingTicket.kind, ticket: th.ticket, text: missingTicket.text };
-    } else if (missingTicket) {
-      const cands = contexts.map((c) => c.ticket).slice(0, 3);
-      log(`意图识别：${missingTicket.kind} 但未指明工单，转人工选择`);
-      const DIAG = '先诊断一次（不建工单）';
-      const pick = await port.chooseOption(
-        '指令',
-        `我听懂了这是一条${missingTicket.kind === 'amend' ? '需求修改' : '说明/缺陷'}，但没说是哪个工单：\n> ${m.text.slice(0, 120)}\n\n怎么处理？`,
-        [DIAG, ...cands],
-        origin,
-      );
-      if (pick === DIAG) cmd = { kind: 'run', text: m.text };
-      else if (cands.includes(pick)) cmd = { kind: missingTicket.kind, ticket: pick, text: missingTicket.text };
-      else {
-        await port.notify('指令', '已取消', origin);
-        return;
-      }
-    }
-
-    // 闭环工单不能改需求：这类"新需求描述"应该开新单，而不是把已交付的工单退回澄清
-    if (cmd.kind === 'amend') {
-      const am = cmd; // 固化窄化后的引用：cmd 后面会被重新赋值，闭包里读不到窄化类型
-      const issue = slashSanityIssue(am, contexts.find((c) => c.ticket === am.ticket));
-      if (issue) {
-        const pick = await port.chooseOption(
-          am.ticket,
-          `${issue}\n\n> ${am.text.slice(0, 120)}\n\n你想怎么处理？`,
-          ['开一个新工单', '记为说明（不回退）', '取消'],
+    const preferredAlias = th?.project
+      ?? (th ? th.run?.project : readLastRunFor(m.chatId)?.project)
+      ?? mentionedProject(projects, m.text)?.project.alias
+      ?? projects.find((p) => p.chatId === m.chatId && m.chatId !== MAIN_CHAT)?.alias
+      ?? cfg.defaultProject;
+    const hitShortcut = !th?.ticket && !th?.req ? findMatchingShortcut(projects, m.text, preferredAlias) : null;
+    if (hitShortcut) {
+      log(`意图识别：命中项目快捷任务 ${hitShortcut.project.alias}/${hitShortcut.spec.id}（跳过模型分类）`);
+      cmd = { kind: 'run', project: hitShortcut.project.alias, text: m.text };
+    } else {
+      // The ingress gate has already verified that this message explicitly @bot.
+      // 工单话题里只看这张单的现场；带上的「最近一次 /run」也只认话题自己的会话（群指针是主线兜底）
+      const contexts = th?.ticket ? ticketContexts().filter((c) => c.ticket === th.ticket) : ticketContexts();
+      const lastRun = th ? (th.run ?? null) : readLastRunFor(m.chatId);
+      const classifyProject = (th?.ticket ? projectOf(th.ticket) : null)
+        ?? resolveProject(projects, th?.project ?? lastRun?.project)
+        ?? mentionedProject(projects, m.text)?.project
+        ?? projects.find(p => p.chatId === m.chatId && m.chatId !== MAIN_CHAT)
+        ?? resolveProject(projects, cfg.defaultProject);
+      const { command, confidence, error, missingTicket } = await classifyCommand(m.text, contexts, classifyProject?.repo, undefined, lastRun);
+      cmd = command;
+      // 识别服务炸了 ≠ 没听懂：前者回"重发一次"，后者才是"我不明白你的意思"
+      if (error) {
+        log(`意图识别失败：${error}`);
+        await port.notify(
+          '指令',
+          /执行配置检查失败/.test(error)
+            ? `${error.slice(0, 200)}。本条请求尚未执行，请在配置验证通过后重新发送。`
+            : `识别服务异常：${error.slice(0, 120)}\n请稍后重试。`,
           origin,
         );
-        if (pick.startsWith('开一个新工单')) cmd = { kind: 'new', requirement: am.text };
-        else if (pick.startsWith('记为说明')) cmd = { kind: 'note', ticket: am.ticket, text: am.text };
+        return;
+      }
+      const namedTicket = (cmd as { ticket?: string }).ticket;
+      log(`意图识别：${cmd.kind}（把握 ${(confidence * 100).toFixed(0)}%）${namedTicket ? ` → ${namedTicket}` : ''}`);
+
+      // 听懂了但缺工单号：工单话题里不用问——话题就是工单（设计稿 §3.4 第 2 条）；主线才问一句
+      if (missingTicket && th?.ticket) {
+        cmd = { kind: missingTicket.kind, ticket: th.ticket, text: missingTicket.text };
+      } else if (missingTicket) {
+        const cands = contexts.map((c) => c.ticket).slice(0, 3);
+        log(`意图识别：${missingTicket.kind} 但未指明工单，转人工选择`);
+        const DIAG = '先诊断一次（不建工单）';
+        const pick = await port.chooseOption(
+          '指令',
+          `我听懂了这是一条${missingTicket.kind === 'amend' ? '需求修改' : '说明/缺陷'}，但没说是哪个工单：\n> ${m.text.slice(0, 120)}\n\n怎么处理？`,
+          [DIAG, ...cands],
+          origin,
+        );
+        if (pick === DIAG) cmd = { kind: 'run', text: m.text };
+        else if (cands.includes(pick)) cmd = { kind: missingTicket.kind, ticket: pick, text: missingTicket.text };
         else {
-          await port.notify(am.ticket, '已取消', origin);
+          await port.notify('指令', '已取消', origin);
           return;
         }
       }
-    }
 
-    // 分类为"回答卡片" → 走待答项路由（自由文本也接受）
-    if (cmd.kind === 'answer') {
-      const c = cmd;
-      const composed = c.target ? `${c.target} ${c.text}` : c.text;
-      const r = port.tryAnswerByText(composed, true, th?.req ?? th?.bug, m.sender);
-      if (await reportAnswer(r, origin)) return;
-      cmd = { kind: 'note', ticket: c.ticket ?? '', text: c.text }; // 卡片已过期 → 退化为说明
-      if (!cmd.ticket) cmd = { kind: 'unknown', text: m.text };
-    }
-
-    // 低置信不猜：给候选让人点（比"没听懂"友好，也是最省事的纠错）
-    // 低置信确认卡只在主线弹：绑定了会话/工单的话题里，下面的话题路由会把它收口成续聊/说明，不用再问人
-    // （真机 2026-09-11：话题里一句意见被判 new@45%，弹了「我不太确定」卡，随后 daemon 重启卡片作废，人的话丢了）
-    if (cmd.kind !== 'unknown' && confidence < 0.6 && !th) {
-      const t = (cmd as { ticket?: string }).ticket ?? [...active.keys()][0] ?? '指令';
-      const pick = await port.chooseOption(
-        t,
-        `我不太确定你的意思（识别为 **${cmd.kind}**，把握 ${(confidence * 100).toFixed(0)}%）：\n> ${m.text.slice(0, 120)}`,
-        [`按 ${cmd.kind} 执行`, '记为说明（/note）', '取消'],
-        origin,
-      );
-      if (pick.startsWith('记为说明')) cmd = { kind: 'note', ticket: t, text: m.text };
-      else if (pick === '取消') {
-        await port.notify(t, '已取消', origin);
-        return;
+      // 闭环工单不能改需求：这类"新需求描述"应该开新单，而不是把已交付的工单退回澄清
+      if (cmd.kind === 'amend') {
+        const am = cmd; // 固化窄化后的引用：cmd 后面会被重新赋值，闭包里读不到窄化类型
+        const issue = slashSanityIssue(am, contexts.find((c) => c.ticket === am.ticket));
+        if (issue) {
+          const pick = await port.chooseOption(
+            am.ticket,
+            `${issue}\n\n> ${am.text.slice(0, 120)}\n\n你想怎么处理？`,
+            ['开一个新工单', '记为说明（不回退）', '取消'],
+            origin,
+          );
+          if (pick.startsWith('开一个新工单')) cmd = { kind: 'new', requirement: am.text };
+          else if (pick.startsWith('记为说明')) cmd = { kind: 'note', ticket: am.ticket, text: am.text };
+          else {
+            await port.notify(am.ticket, '已取消', origin);
+            return;
+          }
+        }
       }
-    }
 
-    if (cmd.kind === 'unknown') {
-      // 没听懂但有待答卡片 → 当作自由文本答案（人的话不该被丢掉）
-      if (await reportAnswer(port.tryAnswerByText(m.text, true, th?.ticket ?? th?.req ?? th?.bug, m.sender), origin)) return;
-      if (!m.mentioned && !th) return; // 没 @ 又没听懂：安静退出（话题里除外，见上）
+      // 分类为"回答卡片" → 走待答项路由（自由文本也接受）
+      if (cmd.kind === 'answer') {
+        const c = cmd;
+        const composed = c.target ? `${c.target} ${c.text}` : c.text;
+        const r = port.tryAnswerByText(composed, true, th?.req ?? th?.bug, m.sender);
+        if (await reportAnswer(r, origin)) return;
+        cmd = { kind: 'note', ticket: c.ticket ?? '', text: c.text }; // 卡片已过期 → 退化为说明
+        if (!cmd.ticket) cmd = { kind: 'unknown', text: m.text };
+      }
+
+      // 低置信不猜：给候选让人点（比"没听懂"友好，也是最省事的纠错）
+      // 低置信确认卡只在主线弹：绑定了会话/工单的话题里，下面的话题路由会把它收口成续聊/说明，不用再问人
+      // （真机 2026-09-11：话题里一句意见被判 new@45%，弹了「我不太确定」卡，随后 daemon 重启卡片作废，人的话丢了）
+      if (cmd.kind !== 'unknown' && confidence < 0.6 && !th) {
+        const t = (cmd as { ticket?: string }).ticket ?? [...active.keys()][0] ?? '指令';
+        const pick = await port.chooseOption(
+          t,
+          `我不太确定你的意思（识别为 **${cmd.kind}**，把握 ${(confidence * 100).toFixed(0)}%）：\n> ${m.text.slice(0, 120)}`,
+          [`按 ${cmd.kind} 执行`, '记为说明（/note）', '取消'],
+          origin,
+        );
+        if (pick.startsWith('记为说明')) cmd = { kind: 'note', ticket: t, text: m.text };
+        else if (pick === '取消') {
+          await port.notify(t, '已取消', origin);
+          return;
+        }
+      }
+
+      if (cmd.kind === 'unknown') {
+        // 没听懂但有待答卡片 → 当作自由文本答案（人的话不该被丢掉）
+        if (await reportAnswer(port.tryAnswerByText(m.text, true, th?.ticket ?? th?.req ?? th?.bug, m.sender), origin)) return;
+        if (!m.mentioned && !th) return; // 没 @ 又没听懂：安静退出（话题里除外，见上）
+      }
     }
   }
 
@@ -507,12 +540,14 @@ await announceInterruptedTickets(ctx);
 // 需求池：工单闭环回推提出人并出队；重启丢了的确认/排期卡按状态重发；每日提醒超期待排期
 onEvent(reqEventListener(ctx));
 port.onBugAction = (value, note, actor, source) => handleBugCard(ctx, value, note, actor, source);
+port.onEscalateAction = (value, operator, source) => handleOutputEscalation(ctx, value, operator, source);
 onEvent(event => { void onBugTicketEvent(ctx, event).catch((error: Error) => log(`Bug工单回推失败：${error.message}`)); });
 await recoverBugs(ctx);
 startBugTicker(ctx);
 recoverReqs(ctx);
 startReqTicker(ctx);
 startKbAudit(ctx);
+startShortcutsScheduler(ctx);
 startStopFilePoller(ctx, path.join(dataDir(), 'daemon.stop'));
 // 控制台（src/console）：运行态心跳 + .env 热重载信号 + 动作队列，进程间只有文件
 startHeartbeat(ctx, path.join(dataDir(), 'runtime.json'));

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { asksToCreateReq, parseSlash } from '../commands.js';
+import { asksToCreateReq, isReqPoolQuery, parseSlash } from '../commands.js';
 import type { ChatRef, GateDecision } from '../ports.js';
 import type { Project } from '../projects.js';
 import {
@@ -173,9 +173,17 @@ describe('指令', () => {
     expect(parseSlash('/pool')).toEqual({ kind: 'pool' });
   });
 
-  it('明确要进需求池的说法', () => {
-    for (const t of ['把这个整理成需求', '提个需求', '放进需求池', '记成一条需求']) expect(asksToCreateReq(t)).toBe(true);
-    for (const t of ['这个需求我觉得不对', '需求原文在哪']) expect(asksToCreateReq(t)).toBe(false);
+  it('明确要进需求池的说法 vs 盘点查询需求池', () => {
+    for (const t of ['把这个整理成需求', '提个需求', '放进需求池', '记成一条需求', '转入需求池']) {
+      expect(asksToCreateReq(t)).toBe(true);
+      expect(isReqPoolQuery(t)).toBe(false);
+    }
+    for (const t of ['这个需求我觉得不对', '需求原文在哪', '分析下 多维表格看板 需求池中有那些需求', '获取下我们还未完成的需求', '需求池里有哪些需求']) {
+      expect(asksToCreateReq(t)).toBe(false);
+    }
+    for (const t of ['分析下 多维表格看板 需求池中有那些需求', '获取下我们还未完成的需求', '查看需求池', '需求池里有哪些需求']) {
+      expect(isReqPoolQuery(t)).toBe(true);
+    }
   });
 
   it('会话话题里猜出的 req 按续聊；明确说整理成需求才开需求；需求话题里什么都是续聊', () => {
@@ -282,7 +290,9 @@ describe('需求流程', () => {
     await runFollowup(f.ctx, '重试整理，保留已经下发的任务', chat);
     expect(readReq(r.id)).toMatchObject({ title: CARD.title, processing: '等待补充', revision: 1 });
     expect(readReq(r.id)?.supplements?.at(-1)?.text).toContain('保留已经下发');
-    expect(agent.runText.mock.calls[1][0].prompt).toContain(r.raw);
+    const retryPrompt = agent.runText.mock.calls[1][0].prompt as string;
+    expect(retryPrompt).toContain(r.raw);
+    expect(retryPrompt.split('## 要填满的槽位').length - 1).toBe(1);
     expect(getThread(r.rootId)?.run?.sessionId).toBe('retry');
   });
   it('需求话题的斜杠输入不会被包装成不存在的 skill；发送失败不丢卡片', async () => {

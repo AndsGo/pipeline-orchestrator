@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { sanitizeBlocks } from '../feishu/docs.js';
-import { HINTS_FILE, keywords, readKnowledgeFile, renderHints, scoreEntry, selectHints, writeHints, type KnowledgeEntry } from '../knowledge.js';
+import { filterForBusinessRun, HINTS_FILE, keywords, readKnowledgeFile, renderHints, scoreEntry, selectHints, writeHints, type KnowledgeEntry } from '../knowledge.js';
 
 const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'kb-test-'));
 const T = 'KB-1';
@@ -65,6 +65,17 @@ describe('提示预取与排序', () => {
   it('打分：长词权重更高，完全不相关得 0', () => {
     expect(scoreEntry(entry(), ['nginx'])).toBeGreaterThan(0);
     expect(scoreEntry(entry(), ['完全无关的词'])).toBe(0);
+  });
+
+  it('业务只读 /run 过滤纯研发阶段纪律，保留领域与技术踩坑', () => {
+    const items: KnowledgeEntry[] = [
+      entry({ title: '评审的『独立性纪律』不能替代『前序 BLOCK 项是否已修复』的显式核验', kind: '流程改进', scope: '流程', tags: ['review'] }),
+      entry({ title: 'git diff <base>...HEAD 为空时先检查 sibling worktree', kind: '踩坑', scope: '执行环境', tags: ['worktree'] }),
+      entry({ title: '验收检查单应在首轮问题里给出环境搭建提示', kind: '经验', scope: '本项目', tags: ['40-acceptance'] }),
+      entry({ title: '分页循环终止条件应改为数据驱动而非声明总数', kind: '踩坑', scope: '技术栈', tags: ['分页', '接口'] }),
+    ];
+    const kept = filterForBusinessRun(items);
+    expect(kept.map((e) => e.title)).toEqual(['分页循环终止条件应改为数据驱动而非声明总数']);
   });
 });
 

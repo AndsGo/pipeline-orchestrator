@@ -36,6 +36,8 @@ export interface LastRun {
   chain: number;
   /** claude 会话 ID：优先 --resume 真续（续完不变）；缺失或失效时走拼接降级 */
   sessionId?: string;
+  /** 该轮底层 CLI 实际消耗的工具/对话轮次：超水位后下一句提前切新会话，避免 --resume 70k+ 上下文触发本地模型吞吐悬崖 */
+  toolTurns?: number;
   execution?: import('./engine/configuration.js').ExecutionSnapshot;
   /** 本链条第一轮的用户原话：拼接降级时防止原始任务在第 2 轮后丢失 */
   origin?: string;
@@ -197,6 +199,44 @@ export const QUOTE_MARK = '\n\n【用户引用的消息】';
 /** 只留用户自己说的话：记录、日志、复述都不该带着引用附件（话题里每句都拖着根消息的引用，2026-09-11 真机确认卡因此不可读） */
 export function stripQuote(text: string): string {
   return text.split(QUOTE_MARK)[0].trim();
+}
+
+const SAVED_IMAGE_RE = /\[图片已保存：[^\]]+\]/g;
+const SAVED_FILE_RE = /\[文件已保存：([^\n\]]+?)(?:——[^\]]*)?\]/g;
+const PINNED_FILE_RE = /\n*\[群里置顶的文件 [^\]]+\]/g;
+
+/**
+ * 面向人类阅读的净化文本：保留用户原话与被引用消息的业务文字，
+ * 把给模型看的本地绝对路径与 Read/Bash 工具提示替换成清爽的 `[附图]` / `[附件：文件名]`。
+ */
+export function sanitizeUserDisplayText(text: string): string {
+  let cleaned = text.replace(PINNED_FILE_RE, '');
+  cleaned = cleaned.replace(SAVED_FILE_RE, (_m, rawPath: string) => `[附件：${path.basename(rawPath.trim())}]`);
+  cleaned = cleaned.replace(SAVED_IMAGE_RE, '[附图]');
+  // 连续多张附图折叠为 [附图×N]
+  cleaned = cleaned.replace(/(?:\[附图\]\s*){2,}/g, (seq) => {
+    const count = (seq.match(/\[附图\]/g) ?? []).length;
+    return `[附图×${count}]\n`;
+  });
+  cleaned = cleaned.replace(/【用户引用的消息】/g, '【引用内容】');
+  return cleaned.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** 生成干净的单行标题（优先取有信息量的正文，绝不把本地磁盘路径塞进标题） */
+export function cleanDisplayTitle(text: string, maxLen = 80): string {
+  const sanitized = sanitizeUserDisplayText(text);
+  const parts = sanitized
+    .split(/\n*【引用内容】\n*/)
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const own = parts[0] ?? '';
+  const quoted = parts[1] ?? '';
+  const ownMeaningful = own.replace(/\[附图(?:×\d+)?\]|\[附件：[^\]]+\]/g, '').trim();
+  let combined = own;
+  if (quoted && ownMeaningful.length <= 12) {
+    combined = own ? `${own}｜${quoted}` : quoted;
+  }
+  return (combined || '未命名反馈').slice(0, maxLen).trim();
 }
 
 /** 卡片/日志里指代上次执行的短句：《指令前 60 字》（N 分钟前）。机制细节（第几轮）不给人看 */

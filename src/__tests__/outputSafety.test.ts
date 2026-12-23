@@ -57,8 +57,21 @@ describe('safe output fallback', () => {
     expect(JSON.parse(fallbackOutputResponse(JSON.stringify(nested)).detail)).toEqual({ review: { warning: '未知业务字段不能丢' }, checks: [{ result: '待备份' }] });
   });
 
-  it('withholds unreliable internal handoff syntax rather than publishing the raw response', () => {
-    for (const text of [malformed.slice(0, -1), `前言\n\`\`\`output-result\n${malformed}\n\`\`\``, '{"internal\\u0048andoff":"private",']) {
+  it('withholds unreliable internal handoff syntax while sanitizing valid fenced JSON with benign prose', () => {
+    const fenced = fallbackOutputResponse(`前言说明\n\`\`\`output-result\n${malformed}\n\`\`\``);
+    expect(fenced.summary).toBe('');
+    expect(fenced.risks).toEqual(['仍需实测']);
+    expect(JSON.stringify(fenced)).not.toContain('private');
+
+    const proseWithUnrelatedJson = '普通正文说明\n```json\n{"example": 1}\n```';
+    expect(fallbackOutputResponse(proseWithUnrelatedJson).detail).toBe(proseWithUnrelatedJson);
+
+    for (const text of [
+      malformed.slice(0, -1),
+      `前言\n\`\`\`output-result\n${malformed.slice(0, -1)}\n\`\`\``,
+      `内部泄露 internalHandoff=private\n\`\`\`output-result\n${malformed}\n\`\`\``,
+      '{"internal\\u0048andoff":"private",',
+    ]) {
       const safe = fallbackOutputResponse(text);
       expect(safe.detail).toContain('输出格式异常');
       expect(safe.detail).toContain('仅在内部留档');

@@ -22,13 +22,122 @@ import { engineFor } from '../engine/index.js';
 import { formatCost } from '../cost.js';
 import { CliExecutionError } from '../engine/errors.js';
 import { ExecutionConfigError } from '../engine/configuration.js';
-import { expiredSessionBrief, getThread, rememberThreadRun, sessionFresh } from '../threads.js';
+import { expiredSessionBrief, getThread, rememberThreadRun, sessionFresh, THREAD_SESSION_MAX_TOOL_TURNS, type ThreadRec } from '../threads.js';
+import { MAX_EXPORT_SHEETS } from '../feishu/sheet.js';
+import { readProfile } from '../profile.js';
+import { audienceOf } from '../voice.js';
 import type { DaemonContext } from './context.js';
 import { afterReqTurn, beginReqTurn, confirmLoop, failReqTurn, requirementForThread, reqNudgeFor } from './reqFlow.js';
 import { composeInterviewPrompt, listReqs, parseRequirementCard, renderRequirementCard } from '../requirements.js';
 import { resolveOutput } from '../output/configuration.js';
 import { createOutputRecord, listOutputRecords, renderOutput, type OutputDraft } from '../output/records.js';
-import { composeOutputInstructions, extractOutputOverride, fallbackOutputResponse, parseOutputResponse } from '../output/presentation.js';
+import { composeOutputInstructions, extractOutputOverride, fallbackOutputResponse, parseOutputResponse, recoverOutputResponse } from '../output/presentation.js';
+import { executeShortcut, findProjectShortcut } from '../shortcuts.js';
+
+export function isBusinessAudience(repo: string): boolean {
+  return audienceOf(readProfile(repo)) === 'business';
+}
+
+export function isExplicitMutationRequest(text: string): boolean {
+  return /(?:部署|发布上线|推镜像|推送镜像|重启服务|合并分支|合入\s*(?:master|main|develop)|删库|修改线上|改线上库)/i.test(text);
+}
+
+const SCOPE_OR_EXPORT_RE = /(?:影响面|波及范围|同批|同类.*(?:多少|数量|统计|清单|有哪些)|多少(?:条|个|家|单|笔)|全量|全部店铺|全店|汇总|统计|普查|拉一份|导一份|导出|导表|出个?表|表格|表里|清单|列表|\.csv\b|\.xlsx\b)/i;
+const SHEET_EDIT_RE = /(?:表|sheet|页|列|行|单元格|写回|重算|更新|加上|补上|删掉|过滤|筛选|排序)/i;
+const PURE_DIAGNOSIS_RE = /(?:分析|排查|诊断|什么原因|为什么|怎么回事|看看问题|口径|原理|逻辑|哪道闸|怎么判)/i;
+
+const META_CHITCHAT_RE = /^(?:你是谁|你叫什么|你是什么(?:模型|助手|机器人)?|你(?:现在)?(?:使用|用)的?(?:是什么|什么)?\s*(?:llm|大模型|模型).*|(?:当前|现在)(?:是什么|用的什么)\s*(?:llm|大模型|模型).*|测试(?:一下)?|test|ping)[?？。!！\s]*$/i;
+
+/** 纯身份/模型询问等元对话：即使话题绑了历史在线表，也无需调飞书 API 导出 CSV 或切入 45s 扩查档 */
+export function isMetaChitchatQuery(commandText: string): boolean {
+  if (commandText.includes('【用户引用的消息】') || /\[(?:图片|文件)已保存：/.test(commandText)) return false;
+  return META_CHITCHAT_RE.test(stripQuote(commandText).trim());
+}
+
+/** 判断本轮是否明确要求「扩大面统计 / 批量导出 / 操作在线表」；默认单点报错排查或纯机制追问返回 false */
+export function isExplicitScopeOrExportRequest(commandText: string, hasBoundSheet = false): boolean {
+  const own = stripQuote(commandText).trim();
+  if (isMetaChitchatQuery(commandText)) return false;
+  if (SCOPE_OR_EXPORT_RE.test(own)) return true;
+  if (hasBoundSheet) {
+    if (SHEET_EDIT_RE.test(own)) return true;
+    // 纯分析/问口径且未提及表格或扩查词时，不因历史绑过表就升入 45s 扩查档
+    if (PURE_DIAGNOSIS_RE.test(own)) return false;
+    return true;
+  }
+  if (own.length <= 10 && !PURE_DIAGNOSIS_RE.test(own)) {
+    return SCOPE_OR_EXPORT_RE.test(commandText);
+  }
+  return false;
+}
+
+export function composeBusinessDiagnosticGuard(commandText: string, hasBoundSheet = false): string {
+  if (isExplicitScopeOrExportRequest(commandText, hasBoundSheet)) {
+    return [
+      '【业务按需扩查与导出纪律】',
+      '1. 允许按用户本轮要求执行批量影响面统计，或在出件箱生成 CSV/XLSX 清单（编排器会自动转为飞书在线表格并挂到卡片按钮，无需另写多余的 .md/.txt 说明文件）；优先复用上轮会话或 internalHandoff 中已锁定的库表、错误特征与时间窗口，避免重头翻查代码。',
+      '2. 大表时间边界与 45s 超时护栏：严禁对队列/日志等大表做无时间上下界的裸全表扫描，WHERE 必须带明确的日期/时间区间或索引列；只读连库须显式带 45 秒语句超时（如 psycopg2 传 options="-c statement_timeout=45000 -c default_transaction_read_only=on"）。若遇超时，最多将时间窗口收窄（如缩至 1 小时～1 天内或加 LIMIT 抽样）重试 1 次并在结果中说明采样范围，严禁反复盲目重跑。',
+    ].join('\n');
+  }
+  return [
+    '【业务单点快查纪律】',
+    '1. 单点止血优先：本轮只针对用户指出的具体商品/任务/单据及直接关联代码定位「直接原因 + 界面处理动作」，查清后立即返回结构化 JSON（目标控制在 8 轮工具调用内收尾）。',
+    '2. 严禁自发扩大范围普查：首轮禁止自发对日志/队列/业务大表跑跨天或全表 COUNT/GROUP BY 统计「同窗口还有多少条失败」；若发现疑似批量或时间窗口特征，把已定位的库表名、错误特征与时间窗口写入 JSON 的 internalHandoff，并在 actions 最后提示：「如需统计同批受影响数量或导出清单，请在本话题 @我 回复『查影响面』或『导出同批清单』」。',
+    '3. 禁止写冗余报告文件：详细推理与依据直接放入 JSON 的 detail 字段，未要求导出表格/文件时严禁往出件箱额外写入 .md/.txt 分析报告文件。',
+    '4. 大表窄窗口与 20s 超时护栏：查队列/日志等历史大表前，必须先从目标业务单据取出 create_date/write_date，在 WHERE 中强制带上窄时间上下界（如单据时间前后 30 分钟）或主键范围，严禁裸跑无时间边界的 LIKE \'%...%\'；只读连库须显式带 20 秒语句超时（如 psycopg2 传 options="-c statement_timeout=20000 -c default_transaction_read_only=on"）。若遇超时，最多收窄时间窗口至 1 小时内重试 1 次，严禁原样或无索引盲目重跑。',
+  ].join('\n');
+}
+
+export function isContextOverflowError(text: string | undefined): boolean {
+  if (!text) return false;
+  return /prompt is too long|context(?:_length|_window|\s+length)\s*(?:exceeded|overflow)|too many tokens|maximum context length/i.test(text);
+}
+
+export function buildRolloverPrompt(reply: string, th: ThreadRec | null, prev: LastRun): string {
+  const brief = th?.run ? expiredSessionBrief(th) : null;
+  return brief ? `${brief}\n\n## 本轮用户新消息\n${reply}` : composeFollowupPrompt(prev, reply);
+}
+
+export function compactSheetNote(note: string): string {
+  return note.replace(/[：:]\s*https?:\/\/\S+\s*$/, '').trim();
+}
+
+const IMAGE_DIRECTIVE_RE = /\[图片已保存：[^\]]+\]/g;
+
+export function hasSavedImages(text: string): boolean {
+  return /\[图片已保存：[^\]]+\]/.test(text);
+}
+
+export function stripImageDirectivesForTextFallback(text: string): string {
+  return text.replace(
+    IMAGE_DIRECTIVE_RE,
+    '[用户附带了截图；当前模型环境暂不支持直接读取图片二进制文件，严禁对任何图片路径调用 Read 或 Bash，请直接基于消息中的商品/任务编码与文字线索查库和查代码定位]',
+  );
+}
+
+/** 提取除截图占位、引用抬头和通用礼貌词外的有效业务线索（如 SKU / 任务号 / 报错现象） */
+export function extractMeaningfulTextClues(text: string): string {
+  return text
+    .replace(IMAGE_DIRECTIVE_RE, ' ')
+    .replace(/\[文件已保存：[^\]]+\]/g, ' ')
+    .replace(/\[群里置顶的文件 [^\]]+\]/g, ' ')
+    .replace(/【用户引用的消息】/g, ' ')
+    .replace(/@_user_\d+/g, ' ')
+    .replace(/\b(?:hello|hi|hey|continue|ok|try\s+it)\b/gi, ' ')
+    .replace(/(?:你好|您好|哈喽|在吗|帮我看看|帮忙看看|帮我看下|看看|看下|查一下|查下|分析下这个问题|分析一下这个问题|分析下原因|分析下|定位下问题|定位一下|这个问题|什么原因|怎么回事)/g, ' ')
+    .replace(/[\s,，。!！?？:：;；@'"“”‘’()（）\[\]【】—\-_]+/g, '')
+    .trim();
+}
+
+export function formatBusinessRunFailure(rawError: string, withImages: boolean): string {
+  if (withImages) {
+    return '暂时无法直接识别截图画面中的内容。请把图里的**商品/任务编码（如 ALJxxxxxx、SKU、单号）**或**页面报错提示文字**复制发给我，我马上帮你查库定位原因。';
+  }
+  if (/exit\s+\d+|Claude 执行失败|CLI 执行失败/i.test(rawError)) {
+    return '这次查询分析中途遇到服务波动未能完成，请稍后重试；若持续出现，可换一种问法或附上具体商品/任务编码。';
+  }
+  return `失败：${rawError.slice(0, 300)}`;
+}
 
 /**
  * 单次执行的公共执行体（/run 与续聊共用）：跑会话 → 落盘留痕 → 发结果 → 更新续聊指针。
@@ -65,36 +174,86 @@ export async function execAdhoc(
   let recorded = false;
   // 在线表（feishu/sheet.ts）：会话绑了表就把最新内容导成 outbox/sheet.csv 给它读——人可能在网页里改过
   const boundSheet = opts?.prev?.sheet;
+  const skipBoundSheetIo = Boolean(boundSheet && !req && isMetaChitchatQuery(commandText));
   const sheetDir = path.join(outbox, 'sheet');
   let sheetBefore: Record<string, string> | null = null;
-  if (boundSheet && port.sheets) {
+  let sheetMeta = { totalCount: 0, skippedTitles: [] as string[] };
+  if (boundSheet && port.sheets && !skipBoundSheetIo) {
     try {
-      sheetBefore = await port.sheets().exportDir(boundSheet, sheetDir);
+      sheetBefore = await port.sheets().exportDir(boundSheet, sheetDir, {
+        maxSheets: MAX_EXPORT_SHEETS,
+        onMeta: (m) => { sheetMeta = m; },
+      });
     } catch (e) {
       log(`  在线表导出失败（本轮不带表）：${(e as Error).message.slice(0, 160)}`);
     }
   }
   const pages = sheetBefore ? Object.keys(sheetBefore).map((n) => n.replace(/\.csv$/i, '')) : [];
+  const pageSummary = sheetMeta.skippedTitles.length > 0
+    ? `共 ${sheetMeta.totalCount} 页，已导出首尾最近 ${pages.length} 页：${pages.join('、')}（其余 ${sheetMeta.skippedTitles.length} 个历史页保留在线上未导出、写回时原样不动）`
+    : `共 ${pages.length} 页：${pages.join('、')}`;
   const sheetLine =
     boundSheet && sheetBefore
-      ? `（这次对话绑定了一张在线表格 ${boundSheet.url}，每个工作表页已导出为 ${outbox}/sheet/<页名>.csv（共 ${pages.length} 页：${pages.join('、')}）——人可能在网页里改过，以这些文件为准。这张表是这次对话里你自己先前的输出建成的在线版，不是用户新提供的数据：用户的新问题没提到「表里」时，别把它当作答案的依据，照常查库、查文件。要改某页就原地改写对应的 csv（保持 CSV 格式）；要新增一页就在该目录新建 <新页名>.csv；结束后我会把改动写回同一张表，没改的页不动。**图片等附件放到 ${outbox}/sheet/assets/ 下，单元格里只写文件名**——整格只有文件名的，图片会直接嵌进那个单元格显示；文字里提到文件名的、或非图片附件，会传到附件夹并换成链接。都不会刷进群。表里已有的「[图片]」是已嵌入的图片占位，原样保留不要改。不要把 sheet/ 目录里的文件当作要发给用户的附件，也不要再另存 xlsx。）\n\n`
+      ? `（这次对话绑定了一张在线表格 ${boundSheet.url}，工作表页已导出为 ${outbox}/sheet/<页名>.csv（${pageSummary}）——人可能在网页里改过，以这些文件为准。这张表是这次对话里你自己先前的输出建成的在线版，不是用户新提供的数据：用户的新问题没提到「表里」时，别把它当作答案的依据，照常查库、查文件。要改某页就原地改写对应的 csv（保持 CSV 格式）；要新增一页就在该目录新建 <新页名>.csv；结束后我会把改动写回同一张表，没改的页不动。**图片等附件放到 ${outbox}/sheet/assets/ 下，单元格里只写文件名**——整格只有文件名的，图片会直接嵌进那个单元格显示；文字里提到文件名的、或非图片附件，会传到附件夹并换成链接。都不会刷进群。表里已有的「[图片]」是已嵌入的图片占位，原样保留不要改。不要把 sheet/ 目录里的文件当作要发给用户的附件，也不要再另存 xlsx。）\n\n`
       : '';
+  const business = isBusinessAudience(project.repo);
+  const readOnlyGuard = business && !slashRisks.length
+    ? [
+        '【业务只读边界】当前直接服务非技术业务人员：严禁通过 Bash 执行任何修改数据库、改动线上业务状态、修改仓库文件、推送镜像、部署或重启服务的操作（仅允许只读查询与在出件箱生成导出文件）；若诉求必须执行生产变更或改代码，请勿执行，直接说明原因并建议转交技术负责人或发「/req 一句话需求」。',
+        ...(!req ? [composeBusinessDiagnosticGuard(commandText, Boolean(boundSheet))] : []),
+      ].join('\n')
+    : '';
   // 需求话题的访谈：第 3 轮起逼出《需求说明》（src/requirements.ts roundNudge）
-  const genericPrompt = `${corePrompt}${reqNudgeFor(rootId)}\n\n${sheetLine}（${outboxPromptLine(outbox)}）\n\n（结果会按用户选择的档位发到中文业务群，请全程用中文回复；结尾若有需要用户决定的问题，请逐条编号并给出可选项。你运行在无人值守环境：没有权限提示可点，工具不可用就是不可用——做不到的事直接说做不到，并给出替代路径。你没有 Edit/Write 工具，本会话与后续续聊都不会获得写权限，也不要用 Bash 改写仓库文件绕过限制——不要向用户提出「授予写入权限」这类不存在的选项；凡是要改代码的诉求，直接建议用户发「/req 一句话需求」进需求池（我会在话题里跟提出人梳理清楚、确认排期后自动建工单；开发自己要直接建单可以发 /new），并把你的排查结论浓缩进那一句里。**不要把长任务放到后台然后结束会话**——你一结束就没人会「回来汇报」，出件箱目录也会被清理，后台进程的产物会丢；长任务在本会话内跑完并把产物写进出件箱，跑不完就分批：先交付已完成的部分，并明确告诉用户下一句说什么可以接着跑。）`;
-  const prompt = req ? `${reqNudgeFor(rootId)}\n\n## 本轮输入材料（不是技能调用指令）\n${corePrompt}` : `${genericPrompt}\n\n${composeOutputInstructions()}\n内部工具名称、调用参数和交接说明仅留在执行日志，不默认放进业务摘要或详情。`;
+  const buildPrompt = (core: string): string => {
+    const nudge = reqNudgeFor(rootId, { skipInterviewPrompt: Boolean(req && core.includes('## 要填满的槽位')) });
+    const generic = `${core}${nudge}\n\n${sheetLine}（${outboxPromptLine(outbox)}）\n\n（结果会按用户选择的档位发到中文业务群，请全程用中文回复；结尾若有需要用户决定的问题，请逐条编号并给出可选项。你运行在无人值守环境：没有权限提示可点，工具不可用就是不可用——做不到的事直接说做不到，并给出替代路径。你没有 Edit/Write 工具，本会话与后续续聊都不会获得写权限，也不要用 Bash 改写仓库文件绕过限制——不要向用户提出「授予写入权限」这类不存在的选项；凡是要改代码的诉求，直接建议用户发「/req 一句话需求」进需求池（我会在话题里跟提出人梳理清楚、确认排期后自动建工单；开发自己要直接建单可以发 /new），并把你的排查结论浓缩进那一句里。**不要把长任务放到后台然后结束会话**——你一结束就没人会「回来汇报」，出件箱目录也会被清理，后台进程的产物会丢；长任务在本会话内跑完并把产物写进出件箱，跑不完就分批：先交付已完成的部分，并明确告诉用户下一句说什么可以接着跑。${readOnlyGuard ? `\n${readOnlyGuard}` : ''}）`;
+    return req ? `${nudge}\n\n## 本轮输入材料（不是技能调用指令）\n${core}` : `${generic}\n\n${composeOutputInstructions()}\n内部工具名称、调用参数和交接说明仅留在执行日志，不默认放进业务摘要或详情。`;
+  };
+  let prompt = buildPrompt(corePrompt);
   try {
     if (chain > 0 && !opts?.prev?.execution) throw new ExecutionConfigError('旧会话缺少实际执行配置记录，不能根据当前默认值猜测。请发起新的 /run 会话。');
     const engine = engineFor(project.repo, 'run', opts?.prev?.execution);
-    const r = await engine.runText({
+    const baseRunOpts = {
       cwd: project.repo,
-      prompt,
       tools: 'Read,Grep,Glob,Bash,Skill,WebFetch',
       model: process.env.PIPELINE_RUN_MODEL ?? 'sonnet',
       maxTurns: 40,
       budgetUsd: Number(process.env.PIPELINE_RUN_BUDGET ?? 3),
       pluginDir: PLUGIN_DIR,
-      resumeSessionId: opts?.resumeSessionId,
-    });
+    };
+    const hasImages = !req && (hasSavedImages(commandText) || hasSavedImages(corePrompt));
+    const textClues = hasImages ? extractMeaningfulTextClues(commandText) : '';
+    const buildImageTextFallbackPrompt = (): string => {
+      const baseCore = opts?.resumeSessionId && opts.prev
+        ? buildRolloverPrompt(commandText, getThread(rootId), opts.prev)
+        : corePrompt;
+      return buildPrompt(stripImageDirectivesForTextFallback(baseCore));
+    };
+    let r: Awaited<ReturnType<typeof engine.runText>>;
+    try {
+      r = await engine.runText({ ...baseRunOpts, prompt, resumeSessionId: opts?.resumeSessionId });
+      if (r.isError && opts?.resumeSessionId && opts.prev && !req && isContextOverflowError(r.text)) {
+        log('  ⚠ 原会话上下文超长（Prompt is too long），沿用原执行配置切换新会话自动重试');
+        prompt = buildPrompt(buildRolloverPrompt(commandText, getThread(rootId), opts.prev));
+        r = await engine.runText({ ...baseRunOpts, prompt });
+      } else if (r.isError && hasImages && textClues.length >= 4 && !isContextOverflowError(r.text)) {
+        log('  ⚠ 带图会话执行异常，检测到有效文字线索，剥离图片路径自动降级纯文本重试一次');
+        prompt = buildImageTextFallbackPrompt();
+        r = await engine.runText({ ...baseRunOpts, prompt });
+      }
+    } catch (err) {
+      if (opts?.resumeSessionId && opts.prev && !req && isContextOverflowError((err as Error).message)) {
+        log('  ⚠ 原会话上下文超长（Prompt is too long），沿用原执行配置切换新会话自动重试');
+        prompt = buildPrompt(buildRolloverPrompt(commandText, getThread(rootId), opts.prev));
+        r = await engine.runText({ ...baseRunOpts, prompt });
+      } else if (hasImages && textClues.length >= 4 && !isContextOverflowError((err as Error).message)) {
+        log('  ⚠ 带图会话执行崩溃（exit 1），检测到有效文字线索，剥离图片路径自动降级纯文本重试一次');
+        prompt = buildImageTextFallbackPrompt();
+        r = await engine.runText({ ...baseRunOpts, prompt });
+      } else {
+        throw err;
+      }
+    }
     const at = new Date().toISOString();
     ctx.adhoc.push({ at, project: project.alias, text: commandText.slice(0, 200), costUsd: r.costUsd, costStatus: r.costStatus, sessionId: r.sessionId });
     recorded = true;
@@ -125,17 +284,22 @@ export async function execAdhoc(
       failReqTurn(ctx, rootId);
       // 会话中途出错时 result 装的是报错文案。按"执行结果"发出去，等于把失败伪装成成功。
       // 续聊指针也不更新：从一段报错文案"接着办"没有意义
+      const errBody = hasImages || (business && /exit\s+\d+|Claude 执行失败|CLI 执行失败/i.test(r.text))
+        ? formatBusinessRunFailure(r.text, hasImages)
+        : [
+            `⚠️ **这次执行没有正常跑完**，下面是会话返回的错误：`,
+            '',
+            r.text,
+          ].join('\n');
       await port.sendResult(
         `执行未完成 · ${project.alias}`,
         [
-          `⚠️ **这次执行没有正常跑完**，下面是会话返回的错误：`,
-          '',
-          r.text,
+          errBody,
           ...(slashRisks.length
             ? ['', `**这条指令有对外副作用（${slashRisks.join('、')}），中断位置未知——远端状态请自行确认后再重试。**`]
             : []),
         ].join('\n'),
-        `${tail} · 失败，未产出结果`,
+        business ? '执行未完成' : `${tail} · 失败，未产出结果`,
         opts?.chat,
       );
     } else {
@@ -144,21 +308,27 @@ export async function execAdhoc(
       const card = req ? parseRequirementCard(r.text) : null;
       // 结果卡先发：写回在线表可能要几分钟（282 张嵌图 ≈ 6 分钟），人不该盲等；
       // 2026-09-10 真机：daemon 在写回中途无声退出，结果卡没发出去，人只能问「完成情况」
-      const parsed = card ? null : (req ? fallbackOutputResponse(r.text) : parseOutputResponse(r.text) ?? fallbackOutputResponse(r.text));
+      const structured = card || req ? null : parseOutputResponse(r.text);
+      const recovered = card || req || structured ? null : recoverOutputResponse(r.text);
+      if (recovered) log('  ℹ 输出存在轻微字段类型偏差，已自动归一化恢复为结构化卡片');
+      if (!card && !req && !structured && !recovered) log('  ⚠ 输出未通过结构化解析，已降级展示');
+      const parsed = card ? null : (structured ?? recovered ?? fallbackOutputResponse(r.text));
       const draft: OutputDraft = { repo: project.repo, project: project.alias, stage, title: card?.title ?? `执行结果 · ${project.alias}`,
         summary: card ? `**当前问题**\n${card.problem}\n\n**期望变化**\n${card.expected}\n\n**验收方向（待确认）**\n${card.acceptance}` : parsed?.summary ?? '',
         detail: card ? renderRequirementCard(card) : parsed?.detail ?? r.text,
         risks: card ? card.assumptions : [...slashRisks, ...(parsed?.risks ?? [])],
         actions: card ? card.questions : parsed?.actions ?? [], evidence: card ? card.facts : parsed?.evidence ?? [],
-        materialRevision: req ? requirementForThread(rootId)?.revision ?? 0 : undefined, sourceRef: req?.id };
+        materialRevision: req ? requirementForThread(rootId)?.revision ?? 0 : undefined, sourceRef: req?.id,
+        ...(boundSheet?.url ? { sheetUrl: boundSheet.url } : {}),
+        ...(business && !card && !req ? { escalatable: true } : {}) };
       const mid = port.sendOutput ? await port.sendOutput(draft, opts?.chat, outputResolution)
-        : await port.sendResult(draft.title, renderOutput(createOutputRecord(draft, { chatId, rootId }, outputResolution)), tail, opts?.chat);
+        : await port.sendResult(draft.title, renderOutput(createOutputRecord(draft, { chatId, rootId }, outputResolution)), business ? undefined : tail, opts?.chat);
       // 在线表：已绑 → 会话改了的页写回、嵌图、附件夹；未绑 → 出件箱里第一个 csv/xlsx 导成在线表并绑到本会话。
       // 在**子进程**里跑（src/sheetWriteback.ts）：大批量嵌图曾三次让 daemon 无声退出（0xC0000409），崩就崩在子进程里。
       // 任一步失败都退回「按附件发」：文件留在出件箱，下面照常发出
       let sheet = boundSheet;
       let sheetNote = '';
-      if (port.sheets && (boundSheet || collectOutbox(outbox).files.some((f) => /\.(csv|xlsx)$/i.test(f)))) {
+      if (port.sheets && ((boundSheet && sheetBefore) || collectOutbox(outbox).files.some((f) => /\.(csv|xlsx)$/i.test(f)))) {
         try {
           const r = await runSheetWorker({ sheet: boundSheet, sheetDir, sheetBefore, outbox }, log);
           sheet = r.sheet;
@@ -178,6 +348,7 @@ export async function execAdhoc(
         output: r.text,
         chain,
         sessionId: r.sessionId,
+        toolTurns: r.turns,
         execution: r.execution,
         origin: opts?.origin ?? commandText,
         sheet,
@@ -195,7 +366,10 @@ export async function execAdhoc(
       if (mid) rememberRunCard(mid, rec);
       if (sheetNote) {
         log(`  ${sheetNote.slice(0, 160)}`); // 写回/建表要在日志里可见，不只群里一句
-        await port.notify('执行', sheetNote, opts?.chat);
+        const merged = !sheetNote.startsWith('⚠') && sheet?.url && mid && port.updateOutputSheet
+          ? await port.updateOutputSheet(mid, sheet.url, compactSheetNote(sheetNote), opts?.chat)
+          : false;
+        if (!merged) await port.notify('执行', sheetNote, opts?.chat);
       }
       // 出件箱里的文件跟着结果一起发（话题就回话题）；发不出去的要说，别让人以为文件丢了
       const box = collectOutbox(outbox);
@@ -232,7 +406,11 @@ export async function execAdhoc(
     // resume 的启动期失败（id 失效 → CLI 纯文本报错，走不到 JSON 解析）：不打扰群，交给调用方降级。
     // 已经跑起来再失败的（isError）不在此列——那时可能已产生副作用，绝不能静默重跑
     log(`/run 失败：${(e as Error).message.slice(0, 200)}`);
-    await port.notify('执行', `失败：${(e as Error).message.slice(0, 300)}`, opts?.chat);
+    const withImages = !req && (hasSavedImages(commandText) || hasSavedImages(corePrompt));
+    const userErr = business || withImages
+      ? formatBusinessRunFailure((e as Error).message, withImages)
+      : `失败：${(e as Error).message.slice(0, 300)}`;
+    await port.notify('执行', userErr, opts?.chat);
     return false;
   } finally {
     release();
@@ -324,10 +502,10 @@ async function runFollowupOnce(ctx: DaemonContext, reply: string, chat?: ChatRef
     return;
   }
   let last = byCard ?? th?.run ?? runByCard(rootId) ?? readLastRunFor(chatId);
-  // 到期后由用户显式新建会话，不自动换配置或重开。
-  if (th?.run && last === th.run && !sessionFresh(th)) {
-    log(`话题会话到期（${th.turns} 轮，最近 ${th.lastAt}），等待用户显式新建`);
-    await port.notify('执行', '原会话已超过续聊期限。请用 /run 发起新会话；不会自动换配置或新建会话。', chat);
+  const expiredInThread = !!(th?.run && last === th.run && !sessionFresh(th));
+  if (expiredInThread && !last?.execution) {
+    log(`话题会话到期且缺少执行配置记录（${th!.turns} 轮，最近 ${th!.lastAt}），等待用户显式新建`);
+    await port.notify('执行', '原会话已超过续聊期限且缺少执行配置记录。请用 /run 发起新会话；不会根据当前默认值猜测配置。', chat);
     return;
   }
   if (!last) {
@@ -356,13 +534,39 @@ async function runFollowupOnce(ctx: DaemonContext, reply: string, chat?: ChatRef
     await port.notify('执行', `无法确定项目（可用：${describeProjects(projects)}）`, chat);
     return;
   }
+  if (!requirement) {
+    if (isBusinessAudience(project.repo) && isExplicitMutationRequest(stripQuote(reply))) {
+      log(`续聊业务只读模式拦截变更请求：${stripQuote(reply).slice(0, 80)}`);
+      await port.notify('执行', '当前为业务只读助手，不支持在聊天里直接执行部署、发布或线上变更操作；如需运维或上线处理请联系技术负责人。', chat);
+      return;
+    }
+    const shortcut = findProjectShortcut(project, reply);
+    if (shortcut) {
+      log(`续聊命中项目快捷任务 ${project.alias}/${shortcut.id}`);
+      await executeShortcut(ctx, project, shortcut, { commandText: reply, chat, prev: last });
+      return;
+    }
+  }
   const origin = last.origin ?? last.command;
+  const heavyNonThreadRun = !requirement && !expiredInThread && (last.toolTurns ?? 0) >= THREAD_SESSION_MAX_TOOL_TURNS && Boolean(last.execution);
+  if (expiredInThread || heavyNonThreadRun) {
+    const reason = expiredInThread
+      ? `已满 ${th!.turns} 轮对话 / 累计 ${th!.toolTurns ?? th!.run?.toolTurns ?? 0} 轮工具调用，最近 ${th!.lastAt}`
+      : `上轮单次消耗 ${last.toolTurns} 轮工具调用`;
+    log(`话题会话自动轮转（${reason}）on ${project.alias}：沿用原执行配置与绑定表开启新会话`);
+    await execAdhoc(ctx, project, reply, buildRolloverPrompt(reply, th, last), [], last.chain + 1, { origin, chat, prev: last });
+    return;
+  }
   log(`续聊（第 ${last.chain + 1} 轮${last.sessionId ? '，resume' : '，拼接'}）on ${project.alias}: ${stripQuote(reply).slice(0, 80)}`);
   // 话题里不发文字确认（表情回应在 daemon 层加了），主线一句短的；「第 N 轮 / 已带上答复」是机制描述，人不需要
   if (!rootIdOf(chat)) await port.notify('执行', `接着上次 ${describeLastRun(last)} 继续…`, chat);
   if (last.sessionId) {
     // 真续会话：完整历史在会话里，正文只需要答复本身
     await execAdhoc(ctx, project, reply, reply, [], last.chain + 1, { resumeSessionId: last.sessionId, origin, chat, prev: last });
+    return;
+  }
+  if (last.execution) {
+    await execAdhoc(ctx, project, reply, buildRolloverPrompt(reply, th, last), [], last.chain + 1, { origin, chat, prev: last });
     return;
   }
   await port.notify('执行', '原会话缺少可恢复的 session ID。请用 /run 发起新会话。', chat);

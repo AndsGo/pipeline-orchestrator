@@ -60,6 +60,7 @@ export interface InteractionPort {
   /** 人工卡点：通过/驳回 + 说明。detail 为从工件提取的决策材料（AC 清单/任务拆分） */
   confirmGate(ticket: string, gate: string, summary: string, concerns: string[], detail?: string, opts?: GateOutputOptions): Promise<GateDecision>;
   sendOutput?(draft: OutputDraft, to?: ChatRef, resolution?: OutputResolution): Promise<string | undefined>;
+  updateOutputSheet?(messageId: string, sheetUrl: string, sheetNote?: string, to?: ChatRef): Promise<boolean>;
   /** 单向通知 */
   notify(ticket: string, message: string): Promise<void>;
   /** 结构化报告（如验收 AC 结果表）：比 notify 长、要排版。可选——未实现的端口由调用方降级为 notify */

@@ -1,6 +1,6 @@
 import type { OpenQuestion } from '../types.js';
 import { GATE_CN } from '../voice.js';
-import { renderOutput, type OutputRecord } from '../output/records.js';
+import { hasExpandableOutput, renderOutput, type OutputRecord } from '../output/records.js';
 import type { OutputLevel } from '../output/configuration.js';
 
 /**
@@ -10,11 +10,12 @@ import type { OutputLevel } from '../output/configuration.js';
  */
 
 export interface CardAction {
-  kind: 'answer' | 'gate' | 'output' | 'bug';
+  kind: 'answer' | 'gate' | 'output' | 'bug' | 'escalate';
   key: string;
   answer?: string;
   decision?: 'approve' | 'reject';
   level?: OutputLevel;
+  target?: 'req' | 'bug';
 }
 
 export function bugActionCard(title: string, summary: string, key: string, actions: Array<{ label: string; action: string }>): Record<string, unknown> {
@@ -54,6 +55,15 @@ function button(text: string, type: 'primary' | 'default' | 'danger', value: Car
     text: { tag: 'plain_text', content: text },
     type,
     value: value as unknown as Record<string, unknown>,
+  };
+}
+
+function urlButton(text: string, url: string, type: 'primary' | 'default' = 'default'): Record<string, unknown> {
+  return {
+    tag: 'button',
+    text: { tag: 'plain_text', content: text },
+    type,
+    url,
   };
 }
 
@@ -206,7 +216,7 @@ export function resultCard(title: string, body: string, footer?: string): Record
 /** 展示按钮只引用持久结果，不携带可被篡改的正文或审批状态。 */
 export function outputCards(record: OutputRecord, level: OutputLevel = record.level): Record<string, unknown>[] {
   const visible = record.summary && record.detail.length > 6000 ? { ...record, detail: `${record.detail.slice(0, 6000)}\n（详细材料过长，卡片显示前 6000 字；完整材料已保存）` } : record;
-  const body = cardMarkdown(renderOutput(visible, level));
+  const body = cardMarkdown(renderOutput(visible, level, { includeTitle: false }));
   // 按最终 JSON 文本的 UTF-8 字节分卡，风险与行动不截断。
   const chunks: string[] = [];
   let chunk = '';
@@ -221,9 +231,28 @@ export function outputCards(record: OutputRecord, level: OutputLevel = record.le
   const cards = chunks.map((text, i) => resultCard(chunks.length > 1 ? `${record.title}（${i + 1}/${chunks.length}）` : record.title, text));
   const card = cards[0];
   const elements = card.elements as Record<string, unknown>[];
-  elements.push({ tag: 'action', actions: [button(level === 'concise' ? '展开依据' : '简洁显示', 'default', {
-    kind: 'output', key: record.id, level: level === 'concise' ? 'professional' : 'concise',
-  })] });
+  if (record.sheetNote?.trim()) {
+    elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: record.sheetNote.trim() }] });
+  }
+  if (record.escalatedTo?.trim()) {
+    elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: `已转交：${record.escalatedTo.trim()}` }] });
+  }
+  const actions: Record<string, unknown>[] = [];
+  if (level === 'professional' || hasExpandableOutput(record)) {
+    actions.push(button(level === 'concise' ? '展开依据' : '简洁显示', 'default', {
+      kind: 'output', key: record.id, level: level === 'concise' ? 'professional' : 'concise',
+    }));
+  }
+  if (record.sheetUrl?.trim()) {
+    actions.push(urlButton('📊 打开在线表格', record.sheetUrl.trim()));
+  }
+  if (record.stage === 'answer' && record.escalatable && !record.escalatedTo) {
+    actions.push(
+      button('📝 转产品需求', 'default', { kind: 'escalate', key: record.id, target: 'req' }),
+      button('🐞 报系统故障', 'default', { kind: 'escalate', key: record.id, target: 'bug' }),
+    );
+  }
+  if (actions.length) elements.push({ tag: 'action', actions });
   const base = process.env.PREVIEW_BASE_URL?.trim().replace(/\/+$/, '');
   if (base) elements.push(md(`[完整详情](${base}/#/outputs/${encodeURIComponent(record.id)})`));
   return cards;

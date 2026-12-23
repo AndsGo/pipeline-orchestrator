@@ -8,7 +8,7 @@ import { getThread } from '../threads.js';
 import { GATE_CN } from '../voice.js';
 import { SheetService } from './sheet.js';
 import { type ChatRef, chatIdOf, type GateDecision, type GateOutputOptions, type InteractionPort, outputMatchesOrigin, rootIdOf } from '../ports.js';
-import { bindOutputMessage, createOutputRecord, readOutputRecord, renderOutput, type OutputDraft } from '../output/records.js';
+import { attachOutputSheet, bindOutputMessage, createOutputRecord, listOutputRecords, readOutputRecord, renderOutput, type OutputDraft, type OutputRecord } from '../output/records.js';
 import { resolveOutput, type OutputLevel, type OutputResolution } from '../output/configuration.js';
 import type { OpenQuestion } from '../types.js';
 import {
@@ -115,6 +115,7 @@ export interface IncomingMessage {
  */
 export class FeishuPort implements InteractionPort {
   onBugAction?: (value: CardAction, note: string | undefined, actor: string | undefined, context?: { chatId?: string; messageId?: string }) => Promise<Record<string, unknown> | 'failed'>;
+  onEscalateAction?: (value: CardAction, operator: string | undefined, context?: { chatId?: string; messageId?: string }) => Promise<Record<string, unknown> | 'failed' | 'denied'>;
   private pending = new Map<string, Pending>();
   private seq = 0;
 
@@ -149,7 +150,15 @@ export class FeishuPort implements InteractionPort {
           { chatId: data?.context?.open_chat_id, messageId: data?.context?.open_message_id },
         );
         if (update === 'denied') return { toast: { type: 'warning', content: '这张卡只有指定的人能处理（需求排期卡只认项目负责人）' } };
-        if (update === 'failed') return { toast: { type: 'error', content: (data.action?.value as CardAction)?.kind === 'bug' ? 'Bug操作未完成，请查看提示并使用最新材料' : '展开失败，原卡已保留，请稍后重试' } };
+        if (update === 'failed') {
+          const actionKind = (data.action?.value as CardAction)?.kind;
+          const errMsg = actionKind === 'bug'
+            ? 'Bug操作未完成，请查看提示并使用最新材料'
+            : actionKind === 'escalate'
+              ? '转单未完成，请稍后重试'
+              : '展开失败，原卡已保留，请稍后重试';
+          return { toast: { type: 'error', content: errMsg } };
+        }
         return update
           ? { toast: { type: 'success', content: '已收到' }, card: { type: 'raw', data: update } }
           : { toast: { type: 'info', content: '该卡片已处理或已过期' } };
@@ -389,15 +398,23 @@ export class FeishuPort implements InteractionPort {
   }
 
   /** 回调核心（纯逻辑，可单测）：按 key 归位 pending，返回更新后的卡片；未命中返回 null */
-  handleCardAction(value: CardAction | undefined, formValue?: Record<string, string>, operator?: string, context?: { chatId?: string; messageId?: string }): Record<string, unknown> | null | 'denied' | Promise<Record<string, unknown> | 'failed'> {
+  handleCardAction(value: CardAction | undefined, formValue?: Record<string, string>, operator?: string, context?: { chatId?: string; messageId?: string }): Record<string, unknown> | null | 'denied' | Promise<Record<string, unknown> | 'failed' | 'denied'> {
     if (!value?.key) return null;
     if (value.kind === 'bug') return this.onBugAction ? this.onBugAction(value, formValue?.note?.trim(), operator, context) : 'denied';
+    if (value.kind === 'escalate') return this.onEscalateAction ? this.onEscalateAction(value, operator, context) : 'denied';
     if (value.kind === 'output') {
       if (value.level !== 'concise' && value.level !== 'professional') return null;
       const record = readOutputRecord(value.key);
       if (!record || (record.stage === 'confirmation' && record.sourceRef) || !record.chatId || !record.messageId || record.chatId !== context?.chatId || record.messageId !== context?.messageId) return 'denied';
       const cards = outputCards(record, value.level);
-      if (cards.length > 1) return this.prepareOutputUpdate(cards, { chatId: record.chatId, rootId: record.rootId });
+      const target = { chatId: record.chatId, rootId: record.rootId };
+      const needsAttachment = value.level === 'professional' && record.detail.length > 6000 && !this.hasOutputAttachment(record.id);
+      if (cards.length > 1 || needsAttachment) {
+        return this.prepareOutputUpdate(cards, target).then(async (card) => {
+          if (card !== 'failed' && needsAttachment) await this.sendOutputAttachment(record, target);
+          return card;
+        });
+      }
       return cards[0];
     }
     const p = this.pending.get(value.key);
@@ -771,19 +788,44 @@ export class FeishuPort implements InteractionPort {
     return this.postCard(resultCard(title, clipped, footer), this.targetFor(title, to));
   }
 
+  private outputByMessage = new Map<string, string>();
+
+  private outputAttachmentPath(id: string): string {
+    return path.join(dataDir(), 'outputs', `${id}.md`);
+  }
+
+  private hasOutputAttachment(id: string): boolean {
+    return fs.existsSync(this.outputAttachmentPath(id));
+  }
+
+  private shouldAttachOutputDetail(record: OutputRecord, level: OutputLevel): boolean {
+    if (record.detail.length <= 6000) return false;
+    return record.stage === 'confirmation' || level === 'professional' || !record.summary.trim();
+  }
+
+  private async sendOutputAttachment(record: OutputRecord, to: { chatId: string; rootId?: string }): Promise<void> {
+    if (this.hasOutputAttachment(record.id)) return;
+    const file = this.outputAttachmentPath(record.id);
+    fs.writeFileSync(file, record.detail, 'utf-8');
+    const uploaded = await this.sendFiles(record.sourceRef ?? record.project ?? record.title, [file], to);
+    if (uploaded.failed.length) {
+      removeFile(file);
+      await this.notify(record.title, '⚠ 完整材料附件发送失败；原文已保存，请稍后重发。审批前请确认已看到完整依据。', to);
+    }
+  }
+
   async sendOutput(draft: OutputDraft, to?: ChatRef, resolution?: OutputResolution): Promise<string | undefined> {
     const target = this.targetFor(draft.sourceRef ?? draft.project ?? draft.title, to);
     const record = createOutputRecord(draft, { chatId: target.chatId ?? this.cfg.chatId, rootId: target.rootId }, resolution);
     const cards = outputCards(record);
     const mid = await this.postCard(cards[0], target);
-    if (mid) bindOutputMessage(record.id, mid);
+    if (mid) {
+      bindOutputMessage(record.id, mid);
+      this.outputByMessage.set(mid, record.id);
+    }
     for (const continuation of cards.slice(1)) await this.postCard(continuation, target);
-    if (draft.detail.length > 6000) {
-      const file = path.join(dataDir(), 'outputs', `${record.id}.md`);
-      fs.writeFileSync(file, draft.detail, 'utf-8');
-      const to = { ...target, chatId: target.chatId ?? this.cfg.chatId };
-      const uploaded = await this.sendFiles(draft.sourceRef ?? draft.project ?? draft.title, [file], to);
-      if (uploaded.failed.length) await this.notify(draft.title, '⚠ 完整材料附件发送失败；原文已保存，请稍后重发。审批前请确认已看到完整依据。', to);
+    if (this.shouldAttachOutputDetail(record, record.level)) {
+      await this.sendOutputAttachment(record, { ...target, chatId: target.chatId ?? this.cfg.chatId });
     }
     return mid;
   }
@@ -792,9 +834,25 @@ export class FeishuPort implements InteractionPort {
     const record = readOutputRecord(id);
     if (!record?.messageId || record.stage === 'confirmation' || !outputMatchesOrigin(record, to ?? this.cfg.chatId)) return false;
     const cards = outputCards(record, level);
-    const prepared = await this.prepareOutputUpdate(cards, { chatId: record.chatId!, rootId: rootIdOf(to) ?? record.rootId });
+    const target = { chatId: record.chatId!, rootId: rootIdOf(to) ?? record.rootId };
+    const prepared = await this.prepareOutputUpdate(cards, target);
     if (prepared === 'failed') return false;
-    return this.patchCard(record.messageId, prepared);
+    const ok = await this.patchCard(record.messageId, prepared);
+    if (ok && level === 'professional' && record.detail.length > 6000) {
+      await this.sendOutputAttachment(record, target);
+    }
+    return ok;
+  }
+
+  async updateOutputSheet(messageId: string, sheetUrl: string, sheetNote?: string, to?: ChatRef): Promise<boolean> {
+    if (!messageId) return false;
+    const id = this.outputByMessage.get(messageId) ?? listOutputRecords().find(r => r.messageId === messageId)?.id;
+    if (!id) return false;
+    const current = readOutputRecord(id);
+    if (!current || !outputMatchesOrigin(current, to ?? this.cfg.chatId)) return false;
+    const updated = attachOutputSheet(id, sheetUrl, sheetNote);
+    const cards = outputCards(updated, updated.level);
+    return this.patchCard(messageId, cards[0]);
   }
 
   /** 发送运行面板卡片（/dashboard 指令） */

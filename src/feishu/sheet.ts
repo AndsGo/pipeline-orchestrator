@@ -9,6 +9,30 @@ import { colLetter, coverRange, diffRanges, IMAGE_PLACEHOLDER, linkifyCells, par
  * 反过来让应用去改人建的表，每张都要人手动加应用为协作者，业务方一定会忘。
  * 需要的应用权限：drive:drive、docs:document:import、sheets:spreadsheet。
  */
+export const MAX_EXPORT_SHEETS = 4;
+
+export interface ExportDirOptions {
+  /** 最多导出的工作表页数（超出时取首尾页，兼顾前置/后置新增快照页与初始页） */
+  maxSheets?: number;
+  /** 回填总页数与未导出的历史页标题 */
+  onMeta?: (meta: { totalCount: number; skippedTitles: string[] }) => void;
+}
+
+export function selectSheetsForExport(sheets: Worksheet[], maxSheets?: number): { selected: Worksheet[]; skippedTitles: string[] } {
+  if (!maxSheets || maxSheets <= 0 || sheets.length <= maxSheets) {
+    return { selected: sheets, skippedTitles: [] };
+  }
+  const headCount = Math.ceil(maxSheets / 2);
+  const tailCount = maxSheets - headCount;
+  const keepIds = new Set<string>([
+    ...sheets.slice(0, headCount).map((s) => s.id),
+    ...sheets.slice(-tailCount).map((s) => s.id),
+  ]);
+  const selected = sheets.filter((s) => keepIds.has(s.id));
+  const skippedTitles = sheets.filter((s) => !keepIds.has(s.id)).map((s) => s.title);
+  return { selected, skippedTitles };
+}
+
 export interface SheetRef {
   token: string;
   url: string;
@@ -256,10 +280,13 @@ export class SheetService {
    * 整本表 → 目录下每页一个 csv（文件名 = 工作表标题），给会话读。
    * 返回 {文件名 → csv 内容}，供事后比对会话改了哪几页
    */
-  async exportDir(ref: SheetRef, dir: string): Promise<Record<string, string>> {
+  async exportDir(ref: SheetRef, dir: string, opts?: ExportDirOptions): Promise<Record<string, string>> {
     fs.mkdirSync(dir, { recursive: true });
     const out: Record<string, string> = {};
-    for (const ws of await this.listSheets(ref)) {
+    const all = await this.listSheets(ref);
+    const { selected, skippedTitles } = selectSheetsForExport(all, opts?.maxSheets);
+    opts?.onMeta?.({ totalCount: all.length, skippedTitles });
+    for (const ws of selected) {
       const name = sheetFileName(ws.title);
       const csv = toCsv(await this.readAll(ref, ws));
       fs.writeFileSync(path.join(dir, name), csv, 'utf-8');

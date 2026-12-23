@@ -4,24 +4,200 @@ export { renderOutput } from './records.js';
 export interface OutputResponse { summary: string; detail: string; risks: string[]; actions: string[]; evidence: string[]; }
 
 export function composeOutputInstructions(): string {
-  return `请在本次调用中同时生成简洁摘要与完整说明，只返回一个 JSON 对象，可用 \`\`\`output-result 代码围栏包裹。结构必须为：
-{"summary":"面向用户的简洁结论，不能为空","detail":"完整说明、推理依据与必要技术细节","risks":["所有会影响用户决策的风险、限制、未验证事项"],"actions":["用户需要采取的行动或作出的决定"],"evidence":["实际引用的来源、文件、检查或测试结果"]}
-五个业务字段必须全部提供。另可提供可选的 internalHandoff 字符串，仅供会话交接，记录内部工具地址、脚本路径、调用参数；这些内部交接信息不得放入业务五字段。除此之外不得增加字段。summary、detail 为字符串；risks、actions、evidence 为字符串数组，没有内容时用 []。摘要必须独立可读，先回答业务结论、影响和下一步，用短句和日常词，不以函数名、字段名或工具过程开头；明确区分代码核对、测试通过、已上线和线上已验证，不要把检查结果夸大为上线结果。不要截取正文充当摘要，detail 保留专业细节。所有关键风险和待用户决策事项都必须列入 risks/actions，不能仅放在 detail 或 evidence。依据必须真实，不要编造检查或来源。`;
+  return `请在本次调用中同时生成简洁摘要与完整说明，**直接**返回一个 JSON 对象，可用 \`\`\`output-result 代码围栏包裹，不要在代码块前后输出过程说明、前言或「好的」。结构必须为：
+{"summary":"面向业务的简洁结论（100～150 字以内，不能为空）","detail":"完整说明、推理依据与必要技术细节","risks":["仅放会阻断操作或必须人工拍板的关键风险，没有填 []"],"actions":["仅放用户现在就能执行的具体动作或需拍板的决定，没有填 []"],"evidence":["实际引用的库表或代码依据1","检查或测试结果依据2"]}
+五个业务字段必须全部提供；其中 risks、actions、evidence 的值必须是 JSON 字符串数组（[...]），哪怕只有 1 条也必须写成 ["..."]，严禁写成裸字符串（没有填 []）。另可提供可选的 internalHandoff 字符串（请勿写成嵌套对象），仅供会话交接，记录内部工具地址、脚本路径、调用参数，不得放入业务五字段。除此之外不得增加字段。
+摘要写作要求：
+1. 第一句直接给结论，用短句和日常词，禁止「经过排查/我检查了」等铺垫，不以函数名、字段名或工具过程开头；summary、risks、actions 面向非技术业务人员，用业务语言表达，不要夹杂代码函数名、数据库表名、脚本文件名或定时任务标识（如 cron_xxx、xxx.py 等技术定位信息仅放入 detail 或 evidence）。
+2. 数据同步/汇总类：只写总体结果与关键异常（最多 3 点），不复述表格明细；报错/异常排查类：只写原因与处理方式。
+3. risks 与 actions 严格控量（简洁视图默认各最多展示 2 条，单条尽量 ≤ 35 字），不要为了填满而凑免责声明；常规注意事项放到 detail，但所有关键风险和待拍板事项不能仅放在 detail。
+4. detail 保留完整专业细节；依据必须真实，不要把代码核对或本地测试夸大为线上已验证，也不要截取正文充当摘要。`;
+}
+
+const FENCED_BLOCK = /```(output-result|json)[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*(?=\r?\n|$)/g;
+const LOOSE_FENCED_BLOCK = /```[ \t]*(output-result|json)?[ \t]*\r?\n([\s\S]*?)(?:\r?\n?```[ \t]*(?=\r?\n|$)|$)/gi;
+const OUTPUT_FIELDS = ['summary', 'detail', 'risks', 'actions', 'evidence'] as const;
+
+interface ExtractedBlock {
+  raw: string;
+  outside: string;
+}
+
+function hasInternalHandoffToken(value: string): boolean {
+  const unescaped = value.replace(/\\u([0-9a-f]{4})/gi, (_, code: string) => String.fromCharCode(parseInt(code, 16)));
+  return /internal[\s_-]*handoff/i.test(unescaped);
+}
+
+/** 仅剥离 JSON 字符串字面量之外的尾随逗号（如 `["a",]` 或 `{"a":1,}`），绝不改动字符串内容 */
+function stripJsonTrailingCommas(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < raw.length && /\s/.test(raw[j])) j++;
+      if (j < raw.length && (raw[j] === '}' || raw[j] === ']')) continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function extractLooseFencedBlock(text: string): ExtractedBlock | null {
+  const strict = extractLastFencedBlock(text);
+  if (strict) return strict;
+  const matches = [...text.matchAll(LOOSE_FENCED_BLOCK)];
+  if (!matches.length) return null;
+  const preferred = matches.filter(m => (m[1] ?? '').toLowerCase() === 'output-result');
+  const pool = preferred.length ? preferred : matches;
+  const picked = pool[pool.length - 1];
+  const start = picked.index ?? 0;
+  const end = start + picked[0].length;
+  return { raw: picked[2], outside: `${text.slice(0, start)}\n${text.slice(end)}` };
+}
+
+/** 提取最后一个结构化代码块（优先 output-result 围栏），容忍模型在前后附带思考/进度文本。 */
+function extractLastFencedBlock(text: string): ExtractedBlock | null {
+  const matches = [...text.matchAll(FENCED_BLOCK)];
+  if (!matches.length) return null;
+  const preferred = matches.filter(m => m[1] === 'output-result');
+  const picked = (preferred.length ? preferred : matches)[(preferred.length ? preferred : matches).length - 1];
+  const start = picked.index ?? 0;
+  const end = start + picked[0].length;
+  return { raw: picked[2], outside: `${text.slice(0, start)}\n${text.slice(end)}` };
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(raw);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+function isValidHandoffValue(v: unknown): boolean {
+  if (v === undefined) return true;
+  if (typeof v === 'string') return true;
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 export function parseOutputResponse(text: string): OutputResponse | null {
   const trimmed = text.trim();
-  const fenced = /^```(?:output-result|json)\s*\n([\s\S]*?)\n```$/.exec(trimmed);
-  let value: unknown;
-  try { value = JSON.parse(fenced ? fenced[1] : trimmed); } catch { return null; }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const candidate = value as Record<string, unknown>;
-  const fields = ['summary', 'detail', 'risks', 'actions', 'evidence'];
-  if (fields.some(key => !Object.hasOwn(candidate, key)) || Object.keys(candidate).some(key => !fields.includes(key) && key !== 'internalHandoff')
-    || (candidate.internalHandoff !== undefined && typeof candidate.internalHandoff !== 'string')
+  const block = extractLastFencedBlock(trimmed);
+  const candidate = parseJsonObject(block ? block.raw : trimmed);
+  if (!candidate) return null;
+  if (OUTPUT_FIELDS.some(key => !Object.hasOwn(candidate, key)) || Object.keys(candidate).some(key => !(OUTPUT_FIELDS as readonly string[]).includes(key) && key !== 'internalHandoff')
+    || !isValidHandoffValue(candidate.internalHandoff)
     || typeof candidate.summary !== 'string' || !candidate.summary.trim() || typeof candidate.detail !== 'string'
-    || ['risks', 'actions', 'evidence'].some(key => !Array.isArray(candidate[key]) || !(candidate[key] as unknown[]).every(item => typeof item === 'string' && !!item.trim()))) return null;
+    || (['risks', 'actions', 'evidence'] as const).some(key => !Array.isArray(candidate[key]) || !(candidate[key] as unknown[]).every(item => typeof item === 'string' && !!item.trim()))) return null;
   const { summary, detail, risks, actions, evidence } = candidate as unknown as OutputResponse;
+  return { summary, detail, risks, actions, evidence };
+}
+
+function normalizeListField(val: unknown): string[] {
+  if (val === undefined || val === null) return [];
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (!s || s === '[]' || /^(?:无|暂无|none|n\/a)$/i.test(s)) return [];
+    const lines = s.split(/\r?\n/).map(l => l.trim().replace(/^[-*•]\s+/, '').trim()).filter(Boolean);
+    return lines.length > 1 ? lines : [s];
+  }
+  if (typeof val === 'number' || typeof val === 'boolean') return [String(val)];
+  if (Array.isArray(val)) {
+    const out: string[] = [];
+    for (const item of val) {
+      if (typeof item === 'string') {
+        const s = item.trim();
+        if (s && s !== '[]') out.push(s);
+      } else if (typeof item === 'number' || typeof item === 'boolean') {
+        out.push(String(item));
+      } else if (item && typeof item === 'object') {
+        const formatted = Object.entries(item as Record<string, unknown>)
+          .filter(([k]) => k !== 'internalHandoff')
+          .map(([k, v]) => `${k}：${typeof v === 'string' ? v.trim() : JSON.stringify(v)}`)
+          .filter(Boolean)
+          .join('；');
+        if (formatted) out.push(formatted);
+      }
+    }
+    return out;
+  }
+  if (typeof val === 'object') {
+    return Object.entries(val as Record<string, unknown>)
+      .filter(([k]) => k !== 'internalHandoff')
+      .map(([k, v]) => `${k}：${typeof v === 'string' ? v.trim() : JSON.stringify(v)}`)
+      .filter(Boolean);
+  }
+  return [];
+}
+
+/**
+ * 面向本地量化模型的宽容结构化恢复：
+ * 当模型已提供合法非空 summary，但次要字段存在轻微类型偏差（如 evidence/risks 写成单字符串、数组含空串、
+ * 漏填 evidence、单复数笔误或尾随逗号）时，在确保绝不泄露 internalHandoff 且不丢任何风险/待办的前提下恢复为整洁业务卡片，
+ * 避免降级向业务群直接吐裸 JSON。
+ */
+export function recoverOutputResponse(text: string): OutputResponse | null {
+  const trimmed = text.trim();
+  const block = extractLooseFencedBlock(trimmed);
+  if (block && hasInternalHandoffToken(block.outside)) return null;
+  const rawCandidate = block ? block.raw.trim() : trimmed;
+  const candidate = parseJsonObject(rawCandidate) ?? parseJsonObject(stripJsonTrailingCommas(rawCandidate));
+  if (!candidate) return null;
+  const hasKnownKey = Object.keys(candidate).some(key => (OUTPUT_FIELDS as readonly string[]).includes(key) || key === 'internalHandoff');
+  if (!hasKnownKey) return null;
+  const sanitizedJson = JSON.stringify(candidate, (key, item: unknown) => key === 'internalHandoff' ? undefined : item);
+  if (hasInternalHandoffToken(sanitizedJson)) return null;
+  const sanitized = JSON.parse(sanitizedJson) as Record<string, unknown>;
+  if (typeof sanitized.summary !== 'string' || !sanitized.summary.trim()) return null;
+
+  const summary = sanitized.summary.trim();
+  const risks = normalizeListField(sanitized.risks);
+  const actions = normalizeListField(sanitized.actions);
+  const evidence = normalizeListField(sanitized.evidence);
+  const baseDetail = typeof sanitized.detail === 'string'
+    ? sanitized.detail
+    : sanitized.detail !== undefined && sanitized.detail !== null
+      ? JSON.stringify(sanitized.detail, null, 2)
+      : '';
+
+  const knownSet = new Set<string>([...OUTPUT_FIELDS, 'internalHandoff']);
+  const extraDetailLines: string[] = [];
+  for (const [k, v] of Object.entries(sanitized)) {
+    if (knownSet.has(k) || v === undefined || v === null || v === '') continue;
+    const listItems = normalizeListField(v);
+    if (!listItems.length) continue;
+    if (/^(?:risk|warning|warnings|blocker|blockers|danger|caution)$|风险|警告|隐患/i.test(k)) {
+      risks.push(...listItems);
+    } else if (/^(?:action|next|todo|todos|steps?)$|待办|建议动作|下一步/i.test(k)) {
+      actions.push(...listItems);
+    } else if (/^(?:evidences|sources?|refs?|references?)$|依据|证据|来源/i.test(k)) {
+      evidence.push(...listItems);
+    } else {
+      extraDetailLines.push(`- **${k}**：${listItems.join('；')}`);
+    }
+  }
+
+  const detail = [
+    baseDetail || summary,
+    ...(extraDetailLines.length ? [`\n\n补充信息：\n${extraDetailLines.join('\n')}`] : []),
+  ].join('');
+
   return { summary, detail, risks, actions, evidence };
 }
 
@@ -29,16 +205,23 @@ export function parseOutputResponse(text: string): OutputResponse | null {
 export function fallbackOutputResponse(text: string): OutputResponse {
   const empty = { summary: '', risks: [], actions: [], evidence: [] };
   const withheld = { ...empty, detail: '输出格式异常，无法安全展示；原始内容已仅在内部留档，请重新生成回复。' };
-  const hasHandoff = (value: string): boolean => /internal[\s_-]*handoff/i.test(value.replace(/\\u([0-9a-f]{4})/gi, (_, code: string) => String.fromCharCode(parseInt(code, 16))));
+  const hasHandoff = hasInternalHandoffToken;
   const trimmed = text.trim();
-  const fenced = /^```(?:output-result|json)\s*\n([\s\S]*?)\n```$/.exec(trimmed);
+  const block = extractLastFencedBlock(trimmed);
+  if (block && hasHandoff(block.outside)) return withheld;
+  const raw = block ? block.raw : trimmed;
   let value: unknown;
-  try { value = JSON.parse(fenced ? fenced[1] : trimmed); }
+  try { value = JSON.parse(raw); }
   catch { return hasHandoff(text) ? withheld : { ...empty, detail: text }; }
+  const isObj = !!value && typeof value === 'object' && !Array.isArray(value);
+  const hasOutputKey = isObj && Object.keys(value as Record<string, unknown>).some(key => (OUTPUT_FIELDS as readonly string[]).includes(key) || key === 'internalHandoff');
+  if (block && block.outside.trim() && !hasOutputKey) {
+    return hasHandoff(text) ? withheld : { ...empty, detail: text };
+  }
   // The replacer removes this field at every depth while retaining all business fields and types.
   const detail = JSON.stringify(value, (key, item: unknown) => key === 'internalHandoff' ? undefined : item, 2);
   if (hasHandoff(detail)) return withheld;
-  const candidate = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const candidate = isObj ? value as Record<string, unknown> : {};
   const items = (key: string): string[] => Array.isArray(candidate[key]) && candidate[key].every((item): item is string => typeof item === 'string' && !!item.trim()) ? candidate[key] : [];
   return { summary: '', detail, risks: items('risks'), actions: items('actions'), evidence: items('evidence') };
 }

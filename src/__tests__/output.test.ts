@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OutputConfigurationConflictError, readOutputConfiguration, resolveOutput, validateOutputConfiguration, writeOutputConfiguration } from '../output/configuration.js';
 import { bindOutputMessage, createOutputRecord, listOutputRecords, readOutputRecord, renderOutput, type OutputDraft } from '../output/records.js';
-import { composeOutputInstructions, extractOutputOverride, parseOutputResponse } from '../output/presentation.js';
+import { composeOutputInstructions, extractOutputOverride, parseOutputResponse, recoverOutputResponse } from '../output/presentation.js';
 
 let root: string;
 let repo: string;
@@ -110,23 +110,92 @@ describe('output records', () => {
     }
     expect(listOutputRecords()).toEqual([restored]);
   });
+
+  it('caps concise answer risks and actions at 2 while keeping all items in professional and non-answer stages', () => {
+    const base = { ...draft(), risks: ['风险1', '风险2', '风险3', '风险4'], actions: ['动作1', '动作2', '动作3'] };
+    const answer = createOutputRecord(base);
+    const concise = renderOutput(answer, 'concise');
+    expect(concise).toContain('风险1');
+    expect(concise).toContain('风险2');
+    expect(concise).not.toContain('风险3');
+    expect(concise).toContain('其余 2 条风险与提醒已折叠');
+    expect(concise).toContain('动作1');
+    expect(concise).toContain('动作2');
+    expect(concise).not.toContain('动作3');
+    expect(concise).toContain('其余 1 项待办已折叠');
+    const professional = renderOutput(answer, 'professional');
+    expect(professional).toContain('风险4');
+    expect(professional).toContain('动作3');
+    for (const stage of ['confirmation', 'intake', 'delivery'] as const) {
+      const text = renderOutput(createOutputRecord({ ...base, stage }), 'concise');
+      expect(text).toContain('风险4');
+      expect(text).toContain('动作3');
+    }
+    expect(renderOutput(answer, 'concise', { includeTitle: false })).not.toContain(`**${answer.title}**`);
+  });
 });
 
 describe('output presentation protocol', () => {
   const result = { summary: '摘要', detail: '完整正文', risks: ['风险'], actions: ['确认'], evidence: ['测试结果'] };
-  it('accepts complete JSON and output-result fences, preserving all material', () => {
+  it('accepts complete JSON and output-result fences, including leading/trailing prose and CRLF', () => {
     const json = JSON.stringify(result);
+    const second = { ...result, summary: '最终摘要' };
     expect(parseOutputResponse(json)).toEqual(result);
     expect(parseOutputResponse(`\`\`\`output-result\n${json}\n\`\`\``)).toEqual(result);
     expect(parseOutputResponse(`\`\`\`json\n${json}\n\`\`\``)).toEqual(result);
-    expect(composeOutputInstructions()).toContain('所有关键风险');
-    expect(composeOutputInstructions()).toContain('不能仅放在 detail');
+    expect(parseOutputResponse(`已完成排查，下面是结果：\n\n\`\`\`output-result\r\n${json}\r\n\`\`\`\n请查收。`)).toEqual(result);
+    expect(parseOutputResponse(`\`\`\`json\n{"foo":1}\n\`\`\`\n\n\`\`\`output-result\n${json}\n\`\`\`\n\n\`\`\`json\n{"bar":2}\n\`\`\``)).toEqual(result);
+    expect(parseOutputResponse(`\`\`\`output-result\n${json}\n\`\`\`\n\n\`\`\`output-result\n${JSON.stringify(second)}\n\`\`\``)).toEqual(second);
+    // Tolerates object/array internalHandoff without degrading the valid business card
+    expect(parseOutputResponse(`\`\`\`output-result\n${JSON.stringify({ ...result, internalHandoff: { desc_blocked: ['ALD030713'], count: 15 } })}\n\`\`\``)).toEqual(result);
+    const prompt = composeOutputInstructions();
+    expect(prompt).toContain('所有关键风险');
+    expect(prompt).toContain('不能仅放在 detail');
+    expect(prompt).toContain('100～150 字');
+    expect(prompt).toContain('数据同步/汇总');
+    expect(prompt).toContain('报错/异常排查');
   });
 
   it('rejects missing summaries, wrong types, extra fields and historical prose without synthesizing an excerpt', () => {
     for (const value of [{ detail: '只有历史正文', risks: [], actions: [], evidence: [] }, { ...result, summary: ' ' }, { ...result, risks: '风险' }, { ...result, evidence: [4] }, { ...result, actions: [''] }, { ...result, extra: true }, null, []]) expect(parseOutputResponse(JSON.stringify(value))).toBeNull();
     expect(parseOutputResponse('历史正文第一段\n\n历史正文第二段')).toBeNull();
-    expect(parseOutputResponse(`前言\n\`\`\`output-result\n${JSON.stringify(result)}\n\`\`\``)).toBeNull();
+    expect(parseOutputResponse('前言\n```json\n{"unrelated": true}\n```')).toBeNull();
+  });
+
+  it('recovers valid business summaries when local GGUF models emit string evidence, blank list items, trailing commas, or extra fields without leaking handoffs', () => {
+    // 2026-12-23 14:08 real Qwen4-35B-A3B regression: evidence emitted as string instead of string[]
+    const stringEvidence = `\`\`\`output-result\n${JSON.stringify({
+      summary: '结论：这不是平台故障，而是被遗留的旧任务挡住了。',
+      detail: '批次 RUN-00000697 详细链路说明',
+      risks: ['5 个禁售商品实际未下架', ''],
+      actions: ['先拍板 5 条人工下架草稿'],
+      evidence: '主库 rds_pg_prod/hbo_product：5 条 stale；刊登分库 public_listing/aliexpress_listing：5 条 draft 任务。',
+      internalHandoff: 'draft ids 331168-331172',
+    })}\n\`\`\``;
+    expect(parseOutputResponse(stringEvidence)).toBeNull();
+    const recovered = recoverOutputResponse(stringEvidence);
+    expect(recovered).toEqual({
+      summary: '结论：这不是平台故障，而是被遗留的旧任务挡住了。',
+      detail: '批次 RUN-00000697 详细链路说明',
+      risks: ['5 个禁售商品实际未下架'],
+      actions: ['先拍板 5 条人工下架草稿'],
+      evidence: ['主库 rds_pg_prod/hbo_product：5 条 stale；刊登分库 public_listing/aliexpress_listing：5 条 draft 任务。'],
+    });
+    expect(JSON.stringify(recovered)).not.toContain('331168');
+
+    // Trailing comma + missing evidence + extra field + loose fence
+    const trailingComma = '``` output-result\n{\n  "summary": "简明结论",\n  "detail": "详细说明",\n  "risks": "单条风险文本",\n  "actions": [],\n  "extraNote": "附加提醒",\n}\n```';
+    expect(recoverOutputResponse(trailingComma)).toEqual({
+      summary: '简明结论',
+      detail: '详细说明\n\n补充信息：\n- **extraNote**：附加提醒',
+      risks: ['单条风险文本'],
+      actions: [],
+      evidence: [],
+    });
+
+    // Must still refuse missing summary or leaked handoff outside fence
+    expect(recoverOutputResponse(JSON.stringify({ detail: '无摘要', risks: [], actions: [], evidence: [] }))).toBeNull();
+    expect(recoverOutputResponse(`泄露 internalHandoff=secret\n\`\`\`output-result\n${JSON.stringify(result)}\n\`\`\``)).toBeNull();
   });
 
   it('only selects explicit current requests, excluding quoted, negated, incidental or contradictory phrases', () => {

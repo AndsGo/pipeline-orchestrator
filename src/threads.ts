@@ -22,8 +22,10 @@ export interface ThreadRec {
   run?: LastRun;
   createdAt: string;
   lastAt: string;
-  /** 会话轮次（首轮 1）；与 lastAt 一起决定会话寿命 */
+  /** 会话轮次（首轮 1）；与 lastAt、toolTurns 一起决定会话寿命 */
   turns: number;
+  /** 当前底层 CLI 会话累计消耗的工具调用轮次（换新 sessionId 时重置） */
+  toolTurns?: number;
   /**
    * 话题里没 @ 机器人的话（拍板 2026-09-11）：不触发、不回复，攒着；下一次有人 @ 时连同那句一起交给会话/工单。
    * 上限 20 条 / 24 小时，超了丢最早的
@@ -71,8 +73,9 @@ export function renderPending(items: Array<{ sender: string; text: string; ts: s
 
 export type Threads = Record<string, ThreadRec>;
 
-/** 会话寿命（拍板 2026-09-10）：超 30 轮或 7 天不活跃 → 下一句开新会话（带摘要），不再 --resume */
-export const THREAD_SESSION_MAX_TURNS = 30;
+/** 会话寿命：超 6 轮对话、累计超 16 轮工具调用（约 55k+ tokens 水位，防本地模型跨 90k 悬崖）或 7 天不活跃 → 下一句沿用原执行配置与绑定表自动开新会话（带压缩摘要与交接锚点），不再无限 --resume 撑爆上下文 */
+export const THREAD_SESSION_MAX_TURNS = 6;
+export const THREAD_SESSION_MAX_TOOL_TURNS = 16;
 export const THREAD_SESSION_IDLE_MS = 7 * 24 * 3600_000;
 const THREADS_CAP = 500;
 const THREADS_TTL_MS = 60 * 24 * 3600_000;
@@ -152,8 +155,9 @@ export function rememberThreadRun(rootId: string, chatId: string, run: LastRun, 
   const all = readThreads(file);
   const at = new Date(now).toISOString();
   const prev = all[rootId];
-  // 换了会话（寿命到期后新开）轮次归 1；同一会话续着数
+  // 换了会话（寿命到期后新开）轮次与累计工具轮次归位；同一会话续着数
   const sameSession = prev?.run?.sessionId && prev.run.sessionId === run.sessionId;
+  const stepTools = run.toolTurns ?? 0;
   all[rootId] = {
     chatId,
     project: run.project,
@@ -166,13 +170,16 @@ export function rememberThreadRun(rootId: string, chatId: string, run: LastRun, 
     createdAt: prev?.createdAt ?? at,
     lastAt: at,
     turns: sameSession ? (prev?.turns ?? 0) + 1 : 1,
+    toolTurns: sameSession ? (prev?.toolTurns ?? 0) + stepTools : stepTools,
   };
   writeThreads(all, file, now);
 }
 
-/** 话题会话还能不能 --resume：轮次与闲置时间任一超限就该换新会话 */
+/** 话题会话还能不能 --resume：对话轮次、累计工具轮次（非需求访谈话题）与闲置时间任一超限就该换新会话 */
 export function sessionFresh(rec: ThreadRec, now = Date.now()): boolean {
-  return rec.turns < THREAD_SESSION_MAX_TURNS && now - Date.parse(rec.lastAt) < THREAD_SESSION_IDLE_MS;
+  const cumulativeTools = rec.toolTurns ?? rec.run?.toolTurns ?? 0;
+  const toolOverLimit = !rec.req && cumulativeTools >= THREAD_SESSION_MAX_TOOL_TURNS;
+  return rec.turns < THREAD_SESSION_MAX_TURNS && !toolOverLimit && now - Date.parse(rec.lastAt) < THREAD_SESSION_IDLE_MS;
 }
 
 /** 压缩留存的过程：最近多少轮、每轮用户原话与输出各留多少字 */
@@ -181,10 +188,40 @@ const BRIEF_COMMAND_CAP = 200;
 const BRIEF_OUTPUT_CAP = 400;
 /** 会话按提示词约定在结尾写的「用到的工具：…」行——不管在输出多后面都要留住，重开的会话靠它知道接口/脚本 */
 const TOOLS_LINE = /^\s*[-*]?\s*\**用到的工具\**[:：].*/gm;
+const STRUCTURED_FENCE = /```(?:output-result|json)[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*(?=\r?\n|$)/g;
 
-/** 每轮只留头几百字 + 工具行；轮数只留最近的（老轮次的全文在 data/adhoc/ 留痕） */
+/** 若输出含结构化 output-result JSON，优先提取业务摘要与 internalHandoff 交接锚点，避免被前置思考过程挤掉 */
+function extractStructuredDigest(output: string): string | null {
+  const trimmed = output.trim();
+  const matches = [...trimmed.matchAll(STRUCTURED_FENCE)];
+  const raw = matches.length ? matches[matches.length - 1][1] : (trimmed.startsWith('{') ? trimmed : null);
+  if (!raw) return null;
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    const summary = typeof obj.summary === 'string' && obj.summary.trim() ? obj.summary.trim().slice(0, BRIEF_OUTPUT_CAP) : '';
+    const rawHandoff = typeof obj.internalHandoff === 'string'
+      ? obj.internalHandoff.trim()
+      : obj.internalHandoff !== undefined && obj.internalHandoff !== null
+        ? JSON.stringify(obj.internalHandoff)
+        : '';
+    const handoff = rawHandoff
+      ? `交接锚点：${rawHandoff.slice(0, BRIEF_OUTPUT_CAP)}`
+      : '';
+    if (!summary && !handoff) return null;
+    return [summary, handoff].filter(Boolean).join('\n');
+  } catch {
+    return null;
+  }
+}
+
+/** 每轮优先留结构化摘要+交接锚点，否则留头几百字 + 工具行；轮数只留最近的（老轮次的全文在 data/adhoc/ 留痕） */
 export function compactRounds(rounds: Round[]): Round[] {
   return rounds.slice(-BRIEF_ROUNDS).map((r) => {
+    const structured = extractStructuredDigest(r.output);
+    if (structured) {
+      return { command: r.command.slice(0, BRIEF_COMMAND_CAP), output: structured };
+    }
     const head = r.output.slice(0, BRIEF_OUTPUT_CAP);
     const tools = (r.output.match(TOOLS_LINE) ?? []).map((l) => l.trim()).filter((l) => !head.includes(l));
     return { command: r.command.slice(0, BRIEF_COMMAND_CAP), output: [head, ...tools].join('\n') };

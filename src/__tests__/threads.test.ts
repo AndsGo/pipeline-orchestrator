@@ -22,6 +22,7 @@ import {
   sessionFresh,
   switchThreadProject,
   takePending,
+  THREAD_SESSION_MAX_TOOL_TURNS,
   THREAD_SESSION_MAX_TURNS,
   type ThreadRec,
   threadOfTicket,
@@ -66,10 +67,13 @@ describe('threads：话题 = 会话（设计稿 2026-09-09-thread-context）', (
     expect(getThread('om_r', f)?.turns).toBe(1);
   });
 
-  it('会话寿命：30 轮或 7 天不活跃即到期；到期摘要带原任务与最近各轮过程（含结尾的「用到的工具」行）', () => {
+  it('会话寿命：6 轮或 7 天不活跃即到期；到期摘要带原任务与最近各轮过程（含结构化摘要与 internalHandoff 交接锚点）', () => {
+    expect(THREAD_SESSION_MAX_TURNS).toBe(6);
     const base: ThreadRec = { chatId: 'oc', run: run(), createdAt: 'x', lastAt: new Date(NOW).toISOString(), turns: 3 };
     expect(sessionFresh(base, NOW + 1000)).toBe(true);
     expect(sessionFresh({ ...base, turns: THREAD_SESSION_MAX_TURNS }, NOW + 1000)).toBe(false);
+    expect(sessionFresh({ ...base, toolTurns: THREAD_SESSION_MAX_TOOL_TURNS }, NOW + 1000)).toBe(false);
+    expect(sessionFresh({ ...base, req: 'REQ-001', toolTurns: THREAD_SESSION_MAX_TOOL_TURNS + 5 }, NOW + 1000)).toBe(true);
     expect(sessionFresh(base, NOW + 7 * 24 * 3600_000 + 1)).toBe(false);
     // 没有 transcript 的旧记录：退回单轮，输出只留头 400 字
     const single = expiredSessionBrief(base)!;
@@ -77,16 +81,36 @@ describe('threads：话题 = 会话（设计稿 2026-09-09-thread-context）', (
     expect(single.length).toBeLessThan(400 + 400);
     // 2026-09-12 真机：第 29 轮用内网接口生了 282 张图，接口写在输出很后面；重开的会话必须还能看到它
     const gen = `282 条全部完成。${'z'.repeat(3000)}\n\n**用到的工具：** POST http://10.0.20.39:8800/edit（JSON {prompt, images:[base64]}）`;
+    const structuredOut = `${'思考过程'.repeat(400)}\n\`\`\`output-result\n${JSON.stringify({
+      summary: '103家店铺同步完成，剩余116,113',
+      detail: '详情',
+      risks: [],
+      actions: [],
+      evidence: [],
+      internalHandoff: 'Next baseline = page 20261219_1540, script=.agents/local/quota.py',
+    })}\n\`\`\``;
     const rounds = [
       { command: '把表里的提示词跑一遍', output: gen },
-      { command: '为什么还是有灯', output: '分析如下……' },
+      { command: '同步今天最新店铺数据', output: structuredOut },
     ];
     const brief = expiredSessionBrief({ ...base, run: run({ transcript: rounds }) })!;
     expect(brief).toContain('[1/2] 用户：把表里的提示词跑一遍');
     expect(brief).toContain('用到的工具：** POST http://10.0.20.39:8800/edit');
-    expect(brief).toContain('[2/2] 用户：为什么还是有灯');
+    expect(brief).toContain('[2/2] 用户：同步今天最新店铺数据');
+    expect(brief).toContain('103家店铺同步完成，剩余116,113');
+    expect(brief).toContain('交接锚点：Next baseline = page 20261219_1540');
+    expect(brief).not.toContain('思考过程思考过程');
     expect(brief).not.toContain('z'.repeat(500));
     expect(compactRounds(rounds)[0].output.length).toBeLessThan(400 + 120);
+    const objHandoffOut = `\`\`\`output-result\n${JSON.stringify({
+      summary: '17个被拦，21个放行',
+      detail: '详情',
+      risks: [],
+      actions: [],
+      evidence: [],
+      internalHandoff: { desc_blocked: ['ALD030713'], pass_count: 21 },
+    })}\n\`\`\``;
+    expect(compactRounds([{ command: '继续分析口径', output: objHandoffOut }])[0].output).toContain('交接锚点：{"desc_blocked":["ALD030713"]');
     expect(expiredSessionBrief({ ...base, run: undefined })).toBeNull();
   });
 

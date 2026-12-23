@@ -13,6 +13,9 @@ import { ticketDir } from '../config.js';
 import { askGate } from '../run/gates.js';
 import type { TicketRun } from '../run/context.js';
 import { saveLastRunFor } from '../followup.js';
+import { getThread, rememberThreadRun } from '../threads.js';
+import type { ExecutionSnapshot } from '../engine/configuration.js';
+import * as runHandler from '../daemon/handlers/run.js';
 
 const agent = vi.hoisted(() => ({ runText: vi.fn() }));
 vi.mock('../engine/index.js', () => ({ engineFor: vi.fn(() => agent) }));
@@ -243,5 +246,102 @@ describe('真实输出发送与展示', () => {
     for (const request of sent) expect(Buffer.byteLength(content(request))).toBeLessThan(30000);
     port.dropPending('T-4');
     await pending;
+  });
+
+  it('简洁问答不重复标题、无可扩展内容隐藏按钮，且长详情仅在展开时上传附件', async () => {
+    const { port, sent } = setup();
+    const uploaded: string[] = [];
+    port.sendFiles = async (_ticket, files) => { uploaded.push(fs.readFileSync(files[0], 'utf8')); return { sent: files, failed: [] }; };
+
+    await port.sendOutput({ stage: 'answer', title: '简洁标题', summary: '只有一句话结论。', detail: '只有一句话结论。', risks: [], actions: [], evidence: [] }, 'c');
+    const shortCard = JSON.parse(content(sent[0]));
+    expect(shortCard.header.title.content).toBe('简洁标题');
+    expect(shortCard.elements[0].text.content).not.toContain('**简洁标题**');
+    expect(shortCard.elements.some((e: { tag?: string }) => e.tag === 'action')).toBe(false);
+
+    const longDetail = '详细排查内容'.repeat(1200);
+    await port.sendOutput({ stage: 'answer', title: '长详情问答', summary: '原因已定位。', detail: longDetail, risks: [], actions: [], evidence: [] }, 'c');
+    expect(uploaded).toEqual([]);
+    const record = listOutputRecords().find(r => r.title === '长详情问答')!;
+    expect(await port.showOutput(record.id, 'professional', 'c')).toBe(true);
+    expect(uploaded).toEqual([longDetail]);
+    // 再次展开不重复上传
+    expect(await port.showOutput(record.id, 'professional', 'c')).toBe(true);
+    expect(uploaded).toEqual([longDetail]);
+  });
+
+  it('工作包 A：话题满 6 轮或遇 Prompt is too long 自动沿用冻结配置与在线表无感切换新会话', async () => {
+    const { ctx, project, sent } = setup();
+    const frozen = { entry: 'run', profileName: 'legacy-claude', model: 'sonnet', tools: 'Read', maxTurns: 40, budgetUsd: 3, timeoutMs: 60000, browser: false, profile: { cli: 'claude', modelSource: 'orchestrator', parameters: {} } } as unknown as ExecutionSnapshot;
+    const boundSheet = { token: 'sht_1', url: 'https://feishu.example/sheets/sht_1', sheetId: '0', title: '汇总表' };
+    const threadChat = { chatId: 'c', rootId: 'om_thread_roll' };
+    for (let i = 0; i < 6; i++) {
+      rememberThreadRun('om_thread_roll', 'c', {
+        at: new Date().toISOString(),
+        project: project.alias,
+        command: `第${i + 1}次同步`,
+        output: `\`\`\`output-result\n${JSON.stringify({ summary: `第${i + 1}轮完成`, detail: 'd', risks: [], actions: [], evidence: [], internalHandoff: 'baseline=20261219_1540' })}\n\`\`\``,
+        chain: i,
+        sessionId: 'old-sess',
+        execution: frozen,
+        sheet: boundSheet,
+      });
+    }
+    expect(getThread('om_thread_roll')?.turns).toBe(6);
+
+    agent.runText.mockResolvedValueOnce({ text: response, turns: 2, costUsd: 1.2, isError: false, sessionId: 'fresh-sess-1', execution: frozen });
+    await runFollowup(ctx, '同步今天最新数据', threadChat);
+    expect(agent.runText).toHaveBeenCalledTimes(1);
+    expect(agent.runText.mock.calls[0][0].resumeSessionId).toBeUndefined();
+    expect(agent.runText.mock.calls[0][0].prompt).toContain('baseline=20261219_1540');
+    expect(getThread('om_thread_roll')?.turns).toBe(1);
+    expect(getThread('om_thread_roll')?.run?.sessionId).toBe('fresh-sess-1');
+    expect(getThread('om_thread_roll')?.run?.sheet).toEqual(boundSheet);
+    // 已绑在线表直接出现在结果卡按钮中
+    expect(content(sent[0])).toContain('📊 打开在线表格');
+    expect(content(sent[0])).toContain(boundSheet.url);
+
+    // 下一轮（未满 6 轮）若在 resume 时遭遇 Prompt is too long，自动降级新会话重试成功
+    agent.runText
+      .mockRejectedValueOnce(new Error('Prompt is too long'))
+      .mockResolvedValueOnce({ text: response, turns: 1, costUsd: 1.1, isError: false, sessionId: 'fresh-sess-2', execution: frozen });
+    await runFollowup(ctx, '再查一次', threadChat);
+    expect(agent.runText).toHaveBeenCalledTimes(3);
+    expect(agent.runText.mock.calls[1][0].resumeSessionId).toBe('fresh-sess-1');
+    expect(agent.runText.mock.calls[2][0].resumeSessionId).toBeUndefined();
+    expect(getThread('om_thread_roll')?.run?.sessionId).toBe('fresh-sess-2');
+  });
+
+  it('工作包 C：在线表链接原位更新进单张结果卡，业务模式跳过技术副作用卡并拦截部署请求', async () => {
+    const { ctx, port, project, sent, patched } = setup();
+    await port.sendOutput({ stage: 'answer', title: '同步结果', summary: '103家店铺同步完成', detail: '详细数据', risks: [], actions: [], evidence: [] }, 'c');
+    const mid = listOutputRecords()[0].messageId!;
+    expect(await port.updateOutputSheet(mid, 'https://feishu.example/sheets/new_1', '📊 在线表已更新（新增页：20261219）', 'c')).toBe(true);
+    expect(patched).toHaveLength(1);
+    expect(content(patched[0])).toContain('📊 打开在线表格');
+    expect(content(patched[0])).toContain('https://feishu.example/sheets/new_1');
+    expect(content(patched[0])).toContain('在线表已更新（新增页：20261219）');
+    // 切换专业视图后在线表按钮依然保留
+    expect(await port.showOutput(listOutputRecords()[0].id, 'professional', 'c')).toBe(true);
+    expect(content(patched[1])).toContain('📊 打开在线表格');
+
+    // 开启项目 audience: business
+    const pDir = path.join(project.repo, 'docs', 'pipeline');
+    fs.mkdirSync(pDir, { recursive: true });
+    fs.writeFileSync(path.join(pDir, 'PIPELINE.md'), '---\naudience: business\n---\n', 'utf-8');
+    const confirmSpy = vi.spyOn(port, 'confirmCommand');
+    agent.runText.mockResolvedValue(result());
+
+    // 1) 自然语言查数/同步即使被标为 sideEffect，也不弹技术确认卡，且注入业务只读边界
+    ctx.execAdhoc = (p, cmd, core, risks, chain, opts) => execAdhoc(ctx, p, cmd, core, risks, chain, opts);
+    await runHandler.handle(ctx, { kind: 'run', text: '同步今天最新店铺数据推送到表里', sideEffect: true }, 'ops_user', { chatId: 'c', rootId: 'om_t1' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(agent.runText.mock.calls.at(-1)?.[0].prompt).toContain('【业务只读边界】');
+
+    // 2) 明确的部署/上线变更请求在业务模式下直接礼貌拦截，不跑模型
+    const callsBefore = agent.runText.mock.calls.length;
+    await runHandler.handle(ctx, { kind: 'run', text: '帮我部署上线到生产环境', sideEffect: true }, 'ops_user', 'c');
+    expect(agent.runText.mock.calls.length).toBe(callsBefore);
+    expect(sent.some(req => content(req).includes('业务只读助手'))).toBe(true);
   });
 });
