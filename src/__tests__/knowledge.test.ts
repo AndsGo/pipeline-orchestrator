@@ -67,15 +67,23 @@ describe('提示预取与排序', () => {
     expect(scoreEntry(entry(), ['完全无关的词'])).toBe(0);
   });
 
-  it('业务只读 /run 过滤纯研发阶段纪律，保留领域与技术踩坑', () => {
+  it('业务只读 /run 过滤纯研发阶段纪律及跨项目 Go/GitLab/单测规则，仅保留当前业务项目的领域经验', () => {
     const items: KnowledgeEntry[] = [
       entry({ title: '评审的『独立性纪律』不能替代『前序 BLOCK 项是否已修复』的显式核验', kind: '流程改进', scope: '流程', tags: ['review'] }),
       entry({ title: 'git diff <base>...HEAD 为空时先检查 sibling worktree', kind: '踩坑', scope: '执行环境', tags: ['worktree'] }),
       entry({ title: '验收检查单应在首轮问题里给出环境搭建提示', kind: '经验', scope: '本项目', tags: ['40-acceptance'] }),
+      entry({ title: '本执行机无 glab CLI，创建 MR 应优先尝试 git push -o merge_request.create', kind: '踩坑', scope: '执行环境', project: 'lakeghost', tags: ['gitlab'] }),
+      entry({ title: 'robfig/cron v3.0.1 的 cron.New() 默认不带 panic recovery', kind: '踩坑', scope: '技术栈', project: 'lakeghost', tags: ['go', 'cron'] }),
+      entry({ title: '无浏览器工具链时用源码级 class token 断言 + 变异验证作为回归防护', kind: '踩坑', scope: '技术栈', project: 'odoo-product', tags: ['前端'] }),
+      entry({ title: '树形归属判定存在多个消费点时收敛共享函数', practice: '实现阶段：抽共享函数；评审/修复阶段：新增的回归测试要覆盖所有消费点', kind: '踩坑', scope: '技术栈', project: 'odoo-product', tags: ['归属'] }),
       entry({ title: '分页循环终止条件应改为数据驱动而非声明总数', kind: '踩坑', scope: '技术栈', tags: ['分页', '接口'] }),
+      entry({ title: '速卖通新刊登页变体属性仅读取 internal_attribute_values_json', kind: '项目常识', scope: '本项目', project: 'odoo-product', tags: ['速卖通', '属性'] }),
     ];
-    const kept = filterForBusinessRun(items);
-    expect(kept.map((e) => e.title)).toEqual(['分页循环终止条件应改为数据驱动而非声明总数']);
+    const kept = filterForBusinessRun(items, 'odoo-product');
+    expect(kept.map((e) => e.title)).toEqual([
+      '分页循环终止条件应改为数据驱动而非声明总数',
+      '速卖通新刊登页变体属性仅读取 internal_attribute_values_json',
+    ]);
   });
 });
 

@@ -34,8 +34,12 @@ export function engineFor(repo: string | undefined, entry: Entry = 'run', frozen
   const prepare = (opts: TextRunOpts): TextRunOpts => {
     assertExecutable(snapshot);
     if (snapshot.profile.cli === 'claude' && snapshot.profile.credentialRef) credentialEnvironment(snapshot.profile.credentialRef);
-    return { ...opts, prompt: sharedPrompt(opts.prompt, opts.cwd, opts.pluginDir), model: snapshot.model,
-      tools: snapshot.tools + (snapshot.browser ? ',mcp__playwright' : ''), maxTurns: snapshot.maxTurns,
+    const noTools = opts.noTools === true;
+    const maxTurns = noTools && Number.isInteger(opts.maxTurns) && opts.maxTurns > 0 && opts.maxTurns < snapshot.maxTurns
+      ? opts.maxTurns
+      : snapshot.maxTurns;
+    return { ...opts, prompt: sharedPrompt(opts.prompt, opts.cwd, noTools ? undefined : opts.pluginDir), model: snapshot.model,
+      tools: noTools ? '' : snapshot.tools + (snapshot.browser ? ',mcp__playwright' : ''), noTools: noTools || undefined, maxTurns,
       budgetUsd: snapshot.budgetUsd, timeoutMs: snapshot.timeoutMs,
       effort: snapshot.profile.parameters.effort, credentialRef: snapshot.profile.credentialRef, settingSources: undefined,
       constraintMode: snapshot.constraintMode ?? 'strict', windowsSandbox: snapshot.profile.parameters.windowsSandbox,
@@ -67,7 +71,7 @@ export function engineFor(repo: string | undefined, entry: Entry = 'run', frozen
       const prepared = prepare(opts);
       await assertRuntimeIdentity(snapshot.profile, opts.cwd, snapshot.nativeContext);
       const result = await native.runText(prepared);
-      if (result.isError) throw new CliExecutionError(result.text || 'CLI 执行失败', { is_error: true, result: result.text, num_turns: result.turns, total_cost_usd: result.costUsd, costStatus: result.costStatus === 'unknown' ? 'unknown' : 'reported', session_id: result.sessionId || '', permission_denials: [] });
+      if (result.isError) throw new CliExecutionError(result.text || 'CLI 执行失败', { is_error: true, ...(result.subtype ? { subtype: result.subtype } : {}), result: result.text, num_turns: result.turns, total_cost_usd: result.costUsd, costStatus: result.costStatus === 'unknown' ? 'unknown' : 'reported', session_id: result.sessionId || '', permission_denials: [] });
       if (opts.resumeSessionId && result.sessionId !== opts.resumeSessionId) throw new Error('CLI 未恢复原会话，拒绝将新会话当作续聊');
       return { ...result, observedModel: observedNativeModel(native.name, result.rawStdout), execution: snapshot };
     },

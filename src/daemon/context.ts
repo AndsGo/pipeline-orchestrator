@@ -17,7 +17,7 @@ export type CommandOf<K extends Command['kind']> = Extract<Command, { kind: K }>
 export type DaemonPort = Pick<
   FeishuPort,
   'notify' | 'chooseOption' | 'confirmGate' | 'confirmCommand' | 'sendDashboard' | 'sendStatus' | 'sendResult' | 'pendingLabels'
-> & { sendBugCard?: FeishuPort['sendBugCard']; sendOutput?: FeishuPort['sendOutput']; showOutput?: FeishuPort['showOutput']; updateOutputSheet?: FeishuPort['updateOutputSheet']; sendFiles?: FeishuPort['sendFiles']; sheets?: FeishuPort['sheets']; openThread?: FeishuPort['openThread']; dropPending?: FeishuPort['dropPending'] };
+> & { sendBugCard?: FeishuPort['sendBugCard']; sendOutput?: FeishuPort['sendOutput']; showOutput?: FeishuPort['showOutput']; updateOutputSheet?: FeishuPort['updateOutputSheet']; refreshOutputCard?: FeishuPort['refreshOutputCard']; sendFiles?: FeishuPort['sendFiles']; sheets?: FeishuPort['sheets']; openThread?: FeishuPort['openThread']; dropPending?: FeishuPort['dropPending'] };
 
 /** 单次执行的轻量台账条目：不建工单，但成本要看得见 */
 export interface AdhocEntry {
@@ -55,10 +55,10 @@ export interface DaemonContext {
     corePrompt: string,
     slashRisks: string[],
     chain: number,
-    opts?: { resumeSessionId?: string; origin?: string; chat?: ChatRef; prev?: LastRun },
+    opts?: { resumeSessionId?: string; origin?: string; chat?: ChatRef; prev?: LastRun; requester?: string; sourceMessageIds?: string[] },
   ): Promise<boolean>;
   /** 续聊：把答复接回上一次单次执行 */
-  runFollowup(reply: string, chat?: ChatRef, quotedMessageId?: string): Promise<void>;
+  runFollowup(reply: string, chat?: ChatRef, quotedMessageId?: string, requester?: string, sourceMessageId?: string): Promise<void>;
   /** 零输入建单的草拟：整段 /run 对话 → 一段需求原文；失败返回 null */
   draftRequirementFromChat(project: Project, last: LastRun): Promise<string | null>;
 }

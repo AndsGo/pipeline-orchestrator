@@ -13,6 +13,7 @@ export interface TextResult {
   costUsd: number;
   turns: number;
   isError: boolean;
+  subtype?: string;
   sessionId?: string;
   execution?: ExecutionSnapshot;
   costStatus?: import('../cost.js').CostStatus;

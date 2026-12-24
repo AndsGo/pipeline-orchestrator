@@ -165,6 +165,7 @@ describe('shortcuts：通用项目快捷任务协议（底座归编排器、脚�
     expect(ctx.adhoc[0].costUsd).toBe(0);
     expect(sent).toHaveLength(1);
     expect(sent[0].data.content).toContain('全仓剩余库存合计 100');
+    expect(sent[0].data.content).not.toContain('<at');
     expect(sent[0].data.content).toContain('📊 打开在线表格');
     expect(sent[0].data.content).toContain('在线表已更新（新增页：20261221_0930）');
     expect(getThread('om_th_a')?.run?.output).toContain('tab=20261221_0930');
@@ -220,5 +221,62 @@ describe('shortcuts：通用项目快捷任务协议（底座归编排器、脚�
     expect(ctx.adhoc[0].costUsd).toBe(0.03);
     expect(sent).toHaveLength(1);
     expect(sent[0].data.content).toContain('欧标图未打速卖通平台标签');
+  });
+
+  it('手动触发快捷任务在卡片展示层 @提问人，定时触发永不 @，报错亦 @提问人', async () => {
+    const { ctx, project, sent } = setupCtx();
+
+    // 1) 手动触发：带 requester open_id → 卡片含 <at id=ou_xxx></at>
+    const okManual = await executeShortcut(ctx, project, sampleSpec, {
+      commandText: '同步今天库存汇总',
+      chat: 'oc_biz',
+      requester: 'ou_manual_user88',
+      runner: async () =>
+        parseShortcutOutput(
+          JSON.stringify({
+            mode: 'direct',
+            summary: '全仓剩余库存正常。',
+            detail: '明细正常。',
+          }),
+        ),
+    });
+    expect(okManual).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].data.content).toContain('<at id=ou_manual_user88></at> 全仓剩余库存正常。');
+
+    // 2) 定时触发：即便带 scheduledSlot 也绝不 @ 任何人
+    sent.length = 0;
+    const okCron = await executeShortcut(ctx, project, sampleSpec, {
+      commandText: '[定时播报 09:30] 每日库存汇总',
+      chat: 'oc_biz',
+      scheduledSlot: '2026-12-24T09:30',
+      requester: 'ou_manual_user88',
+      runner: async () =>
+        parseShortcutOutput(
+          JSON.stringify({
+            mode: 'direct',
+            summary: '定时全仓剩余库存正常。',
+            detail: '明细正常。',
+          }),
+        ),
+    });
+    expect(okCron).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].data.content).not.toContain('<at');
+    expect(sent[0].data.content).not.toContain('ou_manual_user88');
+
+    // 3) 手动触发脚本异常 → 报错消息 @提问人
+    sent.length = 0;
+    const okFail = await executeShortcut(ctx, project, sampleSpec, {
+      commandText: '同步今天库存汇总',
+      chat: 'oc_biz',
+      requester: 'ou_manual_user88',
+      runner: async () => {
+        throw new Error('只读库连接超时');
+      },
+    });
+    expect(okFail).toBe(false);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].data.content).toContain('<at user_id=\\"ou_manual_user88\\"></at> 库存快照同步执行失败：只读库连接超时');
   });
 });

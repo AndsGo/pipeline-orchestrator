@@ -14,6 +14,8 @@ export interface RunOutcome { envelope: Envelope; rawStdout: string; }
 export interface TextRunOpts {
   cwd: string; prompt: string; tools: string; model: string;
   maxTurns: number; budgetUsd: number; pluginDir?: string;
+  /** Explicitly strip all built-in and plugin tools (pure text finalization / interpretation). */
+  noTools?: boolean;
   resumeSessionId?: string; timeoutMs?: number; effort?: string; credentialRef?: string;
   /** Diagnostic native calls only; production engineFor clears this override. */
   settingSources?: string;
@@ -77,10 +79,12 @@ async function execute(opts: TextRunOpts & { schema?: object; mcpConfigFile?: st
   const roleSettings = opts.claudeRolePolicy ? claudeRoleSettings() : undefined;
   try {
     if (schemaFile) fs.writeFileSync(schemaFile, JSON.stringify(opts.schema), { encoding: 'utf8', mode: 0o600 });
+    const effectiveTools = opts.noTools ? '' : opts.tools;
     const argv = ['claude', '-p', '--output-format', 'stream-json', '--verbose',
       '--settings', roleSettings ?? RUNNER_SETTINGS, '--permission-mode', 'dontAsk',
       ...(opts.settingSources !== undefined ? ['--setting-sources', opts.settingSources] : []),
-      '--allowedTools', opts.tools, '--tools', opts.tools.split(',').filter(t => !t.startsWith('mcp__')).join(','),
+      ...(effectiveTools ? ['--allowedTools', effectiveTools] : []),
+      '--tools', effectiveTools ? effectiveTools.split(',').filter(t => !t.startsWith('mcp__')).join(',') : '',
       ...(opts.model === '@cli-default' ? [] : ['--model', opts.model]),
       ...(opts.model === '@cli-default' && !opts.effort ? [] : ['--effort', opts.effort ?? STAGE_EFFORT]),
       '--max-turns', String(opts.maxTurns), '--max-budget-usd', String(opts.budgetUsd),
@@ -93,7 +97,10 @@ async function execute(opts: TextRunOpts & { schema?: object; mcpConfigFile?: st
       let envelope: Envelope | undefined;
       try { envelope = parseClaudeOutput(result.stdout); } catch { /* no valid reported usage */ }
       if (!envelope) throw new Error(`Claude 执行失败（exit ${result.code}）：${result.stderr.slice(-400)}`);
-      return { envelope: { ...envelope, is_error: true, structured_output: undefined, result: envelope.result || `Claude 执行失败（exit ${result.code}）` }, rawStdout: result.stdout };
+      const fallbackResult = envelope.subtype === 'error_max_turns'
+        ? `Claude 执行达到最大轮数上限（max_turns=${opts.maxTurns}，exit ${result.code}）`
+        : `Claude 执行失败（exit ${result.code}）`;
+      return { envelope: { ...envelope, is_error: true, structured_output: undefined, result: envelope.result || fallbackResult }, rawStdout: result.stdout };
     }
     return { envelope: parseClaudeOutput(result.stdout), rawStdout: result.stdout };
   } finally {
@@ -103,11 +110,11 @@ async function execute(opts: TextRunOpts & { schema?: object; mcpConfigFile?: st
 }
 export function runClaudeJson(opts: ClaudeJsonOpts): Promise<RunOutcome> { return execute(opts); }
 export async function runClaudeText(opts: TextRunOpts): Promise<{
-  text: string; costUsd: number; turns: number; isError: boolean; sessionId?: string; rawStdout?: string;
+  text: string; costUsd: number; turns: number; isError: boolean; subtype?: string; sessionId?: string; rawStdout?: string;
 }> {
   const { envelope, rawStdout } = await execute(opts);
   return { text: envelope.result ?? '', costUsd: envelope.total_cost_usd ?? 0,
-    turns: envelope.num_turns ?? 0, isError: envelope.is_error === true, sessionId: envelope.session_id, rawStdout };
+    turns: envelope.num_turns ?? 0, isError: envelope.is_error === true, subtype: envelope.subtype, sessionId: envelope.session_id, rawStdout };
 }
 export async function runStage(repo: string, ticket: string, stage: Exclude<Stage, 'ci'>, extraArgs = '', modelOverride?: string): Promise<RunOutcome> {
   const cfg = STAGES[stage];

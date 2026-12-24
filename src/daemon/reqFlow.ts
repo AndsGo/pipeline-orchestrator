@@ -106,7 +106,7 @@ export async function startReq(ctx: DaemonContext, text: string, sender: string,
   const glossary = await fetchGlossaryBrief(text, project.alias);
   const prompt = `${glossary ? `${glossary}\n---\n` : ''}${composeInterviewPrompt(r, { openReqs: listReqs().filter((o) => OPEN_STATUSES.includes(o.status)), fromThread: !!th?.run })}`;
   const prev = th?.run;
-  await ctx.execAdhoc(project, text, prompt, [], prev ? prev.chain + 1 : 0, { chat: threadOf(r), resumeSessionId: prev?.sessionId, prev });
+  await ctx.execAdhoc(project, text, prompt, [], prev ? prev.chain + 1 : 0, { chat: threadOf(r), resumeSessionId: prev?.sessionId, prev, requester: sender });
 }
 
 /** 访谈里的系统与技能提示（execAdhoc 拼提示词时调）：首轮 core 已带 composeInterviewPrompt 时避免双倍重复拼接；第 3 轮起逼出说明 */
@@ -187,7 +187,7 @@ export async function confirmLoop(ctx: DaemonContext, id: string): Promise<void>
   if (d.approved && d.note?.trim()) {
     const text = `确认时补充：${d.note.trim()}。请更新需求卡片，保留原有范围，改动后重新确认。`;
     save(ctx, { ...r, status: '梳理中', note: `确认时补充：${d.note.trim()}`, supplements: [...(r.supplements ?? []), { text, at: new Date().toISOString() }] });
-    await ctx.runFollowup(text, threadOf(r));
+    await ctx.runFollowup(text, threadOf(r), undefined, r.requester);
     return;
   }
   if (d.approved) {
@@ -202,6 +202,8 @@ export async function confirmLoop(ctx: DaemonContext, id: string): Promise<void>
   await ctx.runFollowup(
     text,
     threadOf(r),
+    undefined,
+    r.requester,
   );
 }
 

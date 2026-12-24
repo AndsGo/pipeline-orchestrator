@@ -219,13 +219,45 @@ export class FeishuPort implements InteractionPort {
           if (data.message?.root_id || data.message?.thread_id) {
             console.log(`[feishu] 消息 ${data.message?.message_id} root=${data.message?.root_id ?? '-'} thread=${data.message?.thread_id ?? '-'} parent=${data.message?.parent_id ?? '-'}`);
           }
+          let hasExplicitQuote = false;
           if (data.message?.parent_id && !quoteIsThreadRoot) {
             const quoted = await port.fetchQuoted(data.message.parent_id, attachments);
             if (quoted) {
+              hasExplicitQuote = true;
               text = `${text}\n\n【用户引用的消息】\n${quoted}`;
             } else {
               // 明说而不是拿半句话硬跑：引用内容没拉到时，下游只会看到这一句话本身
               void port.notify('引用', '你引用的那条消息我没能拉取到内容（可能过久或权限不足），下面只按你这句话本身处理。如需分析引用内容，请粘成文字重发。');
+            }
+          }
+          // 子话题指代上文按需回看（4 层抗噪漏斗）：群主线 100% 不看；有明确引用不看；自包含具体问题不看；
+          // 仅当子话题内出现「分析下上面这个问题 / 看下楼上说的」且无引用时，按需回看本话题近 2 小时内过滤水词后的有效人类补充
+          if (inThread && data.message?.thread_id && !hasExplicitQuote && needsThreadContextLookback(text, false)) {
+            const msgNowMs = data.message?.create_time && Number.isFinite(Number(data.message.create_time))
+              ? Number(data.message.create_time)
+              : Date.now();
+            const lookback = await port.fetchRecentThreadContext(data.message.thread_id, {
+              currentMessageId: data.message?.message_id ?? '',
+              rootId: data.message?.root_id,
+              botOpenId,
+              nowMs: msgNowMs,
+              attachments,
+            });
+            if (lookback) {
+              text = `${text}\n\n【本话题楼上刚补充的上下文】（仅提取与当前指令直接相关的核心问题，忽略无关讨论）\n${lookback}`;
+            }
+          } else if (!inThread && data.message?.chat_id && !hasExplicitQuote && needsMainChatExplicitLookback(text, false)) {
+            const msgNowMs = data.message?.create_time && Number.isFinite(Number(data.message.create_time))
+              ? Number(data.message.create_time)
+              : Date.now();
+            const lookback = await port.fetchRecentChatContext(data.message.chat_id, {
+              currentMessageId: data.message?.message_id ?? '',
+              botOpenId,
+              nowMs: msgNowMs,
+              attachments,
+            });
+            if (lookback) {
+              text = `${text}\n\n【本话题楼上刚补充的上下文】（来自本群主线近 45 分钟楼上相关发言，仅提取与当前指令直接相关的核心问题，忽略无关讨论）\n${lookback}`;
             }
           }
           onMessage({
@@ -855,6 +887,113 @@ export class FeishuPort implements InteractionPort {
     return this.patchCard(messageId, cards[0]);
   }
 
+  /** 多方案点选拍板后，原位刷新原结果卡状态（如显示已选方案或剩余可选数） */
+  async refreshOutputCard(id: string): Promise<boolean> {
+    const record = readOutputRecord(id);
+    if (!record?.messageId) return false;
+    const cards = outputCards(record, record.level);
+    return this.patchCard(record.messageId, cards[0]);
+  }
+
+  /**
+   * 按需回看当前飞书子话题内最近有效上下文（仅在 `needsThreadContextLookback` 判定为指代上文缺主语时调用）。
+   * 失败静默返回 null，绝不阻断原指令执行。
+   */
+  async fetchRecentThreadContext(
+    threadId: string,
+    opts: { currentMessageId: string; rootId?: string; botOpenId?: string; nowMs?: number; attachments?: string[] },
+  ): Promise<string | null> {
+    const listFn = (this.client.im.message as unknown as { list?: (req: unknown) => Promise<{ data?: { items?: ThreadListItem[] } }> }).list;
+    if (typeof listFn !== 'function') return null;
+    try {
+      const res = await listFn.call(this.client.im.message, {
+        params: {
+          container_id_type: 'thread',
+          container_id: threadId,
+          sort_type: 'ByCreateTimeDesc',
+          page_size: 10,
+        },
+      });
+      const picked = filterThreadLookbackItems(res?.data?.items ?? [], {
+        currentMessageId: opts.currentMessageId,
+        rootId: opts.rootId,
+        botOpenId: opts.botOpenId,
+        nowMs: opts.nowMs,
+      });
+      if (!picked.length) return null;
+      const lines: string[] = [];
+      let downloadedImages = 0;
+      for (const item of picked) {
+        const imgNotes: string[] = [];
+        for (const imgKey of item.imageKeys) {
+          if (downloadedImages >= 2) break;
+          const saved = await this.downloadQuotedResource({ messageId: item.messageId, fileKey: imgKey, marker: '', kind: 'image' });
+          if (saved) {
+            downloadedImages++;
+            opts.attachments?.push(saved);
+            imgNotes.push(`[图片已保存：${saved}——文本/图片/PDF 可用 Read 工具查看]`);
+          }
+        }
+        const body = [item.text, ...imgNotes].filter(Boolean).join(' ');
+        if (body) lines.push(`- [${item.timeLabel} 同事发言] ${body}`);
+      }
+      return lines.length ? lines.join('\n') : null;
+    } catch (e) {
+      console.warn(`[feishu] 话题上下文按需回看失败（不影响主流程）：${(e as Error).message.slice(0, 100)}`);
+      return null;
+    }
+  }
+
+  /**
+   * 仅当用户在群主线显式点出「群里上面 / 楼上那条…」且未引用时，按 45 分钟窄窗口与 4 层抗噪漏斗回看本群主线最近 3 条有效人类提问。
+   */
+  async fetchRecentChatContext(
+    chatId: string,
+    opts: { currentMessageId: string; botOpenId?: string; nowMs?: number; attachments?: string[] },
+  ): Promise<string | null> {
+    const listFn = (this.client.im.message as unknown as { list?: (req: unknown) => Promise<{ data?: { items?: ThreadListItem[] } }> }).list;
+    if (typeof listFn !== 'function') return null;
+    try {
+      const res = await listFn.call(this.client.im.message, {
+        params: {
+          container_id_type: 'chat',
+          container_id: chatId,
+          sort_type: 'ByCreateTimeDesc',
+          page_size: 20,
+        },
+      });
+      const picked = filterThreadLookbackItems(res?.data?.items ?? [], {
+        currentMessageId: opts.currentMessageId,
+        botOpenId: opts.botOpenId,
+        nowMs: opts.nowMs,
+        windowMs: MAIN_CHAT_LOOKBACK_WINDOW_MS,
+        limit: 3,
+        mainChatOnly: true,
+      });
+      if (!picked.length) return null;
+      const lines: string[] = [];
+      let downloadedImages = 0;
+      for (const item of picked) {
+        const imgNotes: string[] = [];
+        for (const imgKey of item.imageKeys) {
+          if (downloadedImages >= 2) break;
+          const saved = await this.downloadQuotedResource({ messageId: item.messageId, fileKey: imgKey, marker: '', kind: 'image' });
+          if (saved) {
+            downloadedImages++;
+            opts.attachments?.push(saved);
+            imgNotes.push(`[图片已保存：${saved}——文本/图片/PDF 可用 Read 工具查看]`);
+          }
+        }
+        const body = [item.text, ...imgNotes].filter(Boolean).join(' ');
+        if (body) lines.push(`- [${item.timeLabel} 同事发言] ${body}`);
+      }
+      return lines.length ? lines.join('\n') : null;
+    } catch (e) {
+      console.warn(`[feishu] 群主线上下文按需回看失败（不影响主流程）：${(e as Error).message.slice(0, 100)}`);
+      return null;
+    }
+  }
+
   /** 发送运行面板卡片（/dashboard 指令） */
   async sendDashboard(config: string, runtime: string, tickets: string, to?: ChatRef): Promise<void> {
     await this.postCard(dashboardCard(config, runtime, tickets), to);
@@ -1137,4 +1276,117 @@ export function isBotMentioned(
   if (!botOpenId || !mentions?.length) return false;
   // id 两种形态都见过：事件文档写的是 {open_id,...} 对象，消息接口回的是字符串（2026-09-14 真机：富文本里 @ 两个人含机器人，没被认出）
   return mentions.some((m) => (typeof m.id === 'string' ? m.id : m.id?.open_id) === botOpenId);
+}
+
+export interface ThreadListItem {
+  message_id?: string;
+  msg_type?: string;
+  create_time?: string;
+  thread_id?: string;
+  deleted?: boolean;
+  sender?: { id?: string; sender_type?: string };
+  body?: { content?: string };
+}
+
+export const THREAD_LOOKBACK_WINDOW_MS = 2 * 3600_000;
+export const MAIN_CHAT_LOOKBACK_WINDOW_MS = 45 * 60_000;
+
+/** 第 2 层漏斗（子话题）：仅当无显式引用、短句存在「上面/楼上/刚才」指代且缺少独立业务编码主语时，才触发子话题按需回看 */
+export function needsThreadContextLookback(ownText: string, hasExplicitQuote: boolean): boolean {
+  if (hasExplicitQuote) return false;
+  const raw = ownText.trim();
+  if (!raw || raw.length > 60) return false;
+  if (/^\/(?:list|pool|dashboard|dash|panel|status|help|pause|resume|rewind|use|bind|addproject)\b/i.test(raw)) return false;
+  const body = raw.replace(/^\/(?:req|bug|run|re)[\s:：]*/i, '').trim();
+  if (!body) return false;
+  // 已经自带明确的 SPU/SKU/批次/长数字单号时，说明主语自包含，无需回看他人聊天
+  if (/\b[A-Z]{2,4}[-_]?\d{4,}\b|\b\d{10,}\b/i.test(body)) return false;
+  return /(?:上面|楼上|前面|刚才|刚刚|上一条|上条|他说的|她说的|同事说的).{0,16}(?:问题|报错|情况|需求|原因|这个|那个|话|内容|怎么回事|截图|图片)?|^(?:分析|看看|看下|查下|排查)(?:一下|下)?(?:这个|那个)(?:问题|报错)?[。！!？?\s]*$/i.test(body);
+}
+
+/** 第 2 层漏斗（群主线严格版）：日常主线提问不回看；仅当用户明确点出「群里上面 / 楼上那条…」且无引用、无编码时按 45 分钟窄窗回看 */
+export function needsMainChatExplicitLookback(ownText: string, hasExplicitQuote: boolean): boolean {
+  if (hasExplicitQuote) return false;
+  const raw = ownText.trim();
+  if (!raw || raw.length > 80) return false;
+  if (/^\/(?:list|pool|dashboard|dash|panel|status|help|pause|resume|rewind|use|bind|addproject)\b/i.test(raw)) return false;
+  const body = raw.replace(/^\/(?:req|bug|run|re)[\s:：]*/i, '').trim();
+  if (!body) return false;
+  if (/\b[A-Z]{2,4}[-_]?\d{4,}\b|\b\d{10,}\b/i.test(body)) return false;
+  return /(?:群里|本群)(?:上面|楼上|前面|刚才|上一条|上条)|(?:上面|楼上|上一条|上条)(?:那条|那个|说的|发的|提到的|没有?完结|未完成|没说完|未跑完|的问题|的报错|的商品|的截图|的回复)/i.test(body);
+}
+
+/** 第 3 层漏斗：机械剔除纯附和、社交礼貌词、纯表情、斜杠管理命令以及无实质主语的裸「继续」催促句 */
+export function isThreadChitchatNoise(text: string): boolean {
+  const t = text.replace(/@_user_\d+/g, '').trim();
+  if (!t) return true;
+  if (/^\/[A-Za-z]/.test(t)) return true;
+  if (/^(?:\[[^\[\]\s]{1,10}\]\s*)+$/.test(t)) return true;
+  if (/^(?:继续|接着(?:查|说|看|跑|办|分析)?|继续刚(?:才)?(?:未|为|没)?(?:完成|完结)的?(?:回复|查询|分析)?[\s\S]{0,16}|(?:群里|本群)?(?:上面|楼上|刚才)(?:那条|那个|的)?(?:未|为|没)(?:有)?(?:完成|完结|说完)的?(?:回复|查询|分析)?[，,\s]*(?:请)?(?:继续|接着))[!！?？。，,\s]*$/i.test(t)) {
+    return true;
+  }
+  return /^(?:(?:收到|好的|好滴|好|ok|okay|嗯+|哦+|噢+|行|可以|没问题|谢谢|多谢|感谢|辛苦(?:了|啦)?|明白|了解|知道了|\+1|1|2|666|哈哈+|赞|顶|👍+|👌+|🙏+)[!！?？。，,、\s]*)+$/i.test(t);
+}
+
+function formatUtc8Hm(ms: number): string {
+  const d = new Date(ms + 8 * 3600_000);
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+/** 从话题消息列表中筛出近 2 小时内、非机器人、非噪音的最近 limit 条同事有效补充（按时间正序返回） */
+export function filterThreadLookbackItems(
+  items: ThreadListItem[],
+  opts: {
+    currentMessageId: string;
+    rootId?: string;
+    botOpenId?: string;
+    nowMs?: number;
+    windowMs?: number;
+    limit?: number;
+    mainChatOnly?: boolean;
+  },
+): Array<{ messageId: string; timeLabel: string; text: string; imageKeys: string[] }> {
+  const nowMs = opts.nowMs ?? Date.now();
+  const windowMs = opts.windowMs ?? THREAD_LOOKBACK_WINDOW_MS;
+  const limit = opts.limit ?? 3;
+  const matched: Array<{ createMs: number; messageId: string; timeLabel: string; text: string; imageKeys: string[] }> = [];
+
+  for (const it of items) {
+    const mid = it.message_id ?? '';
+    if (!mid || it.deleted) continue;
+    if (mid === opts.currentMessageId || (opts.rootId && mid === opts.rootId)) continue;
+    if (opts.mainChatOnly && it.thread_id) continue;
+    if (it.sender?.sender_type === 'app') continue;
+    if (opts.botOpenId && it.sender?.id === opts.botOpenId) continue;
+
+    const createMs = Number(it.create_time);
+    if (!Number.isFinite(createMs)) continue;
+    if (nowMs - createMs > windowMs || createMs - nowMs > 60_000) continue;
+
+    if (it.msg_type === 'image') {
+      const ref = attachmentRef('image', it.body?.content, mid);
+      if (ref) {
+        matched.push({ createMs, messageId: mid, timeLabel: formatUtc8Hm(createMs), text: '', imageKeys: [ref.fileKey] });
+      }
+      continue;
+    }
+
+    const parsed = parseMessageText(it.body?.content, it.msg_type);
+    if (!parsed) continue;
+    const hasImages = Boolean(parsed.images?.length);
+    if (!hasImages && isThreadChitchatNoise(parsed.text)) continue;
+
+    matched.push({
+      createMs,
+      messageId: mid,
+      timeLabel: formatUtc8Hm(createMs),
+      text: parsed.text.slice(0, 600),
+      imageKeys: parsed.images ?? [],
+    });
+    if (matched.length >= limit) break;
+  }
+
+  return matched.sort((a, b) => a.createMs - b.createMs).map(({ createMs: _c, ...rest }) => rest);
 }

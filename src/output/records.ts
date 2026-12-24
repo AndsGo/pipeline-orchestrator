@@ -4,6 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { dataDir } from '../paths.js';
 import { OUTPUT_LEVELS, OUTPUT_STAGES, resolveOutput, withOutputLock, writeOutputJson, type OutputLevel, type OutputResolution, type OutputStage } from './configuration.js';
 
+export interface ReqOption {
+  /** 点选按钮上的简短方案名（如「方案A：仅显示低风险图（推荐）」） */
+  label: string;
+  /** 选定后带入需求池的一句话完整需求描述 */
+  summary: string;
+}
+
 export interface OutputDraft {
   repo?: string;
   project?: string;
@@ -21,6 +28,9 @@ export interface OutputDraft {
   sheetNote?: string;
   escalatable?: boolean;
   escalatedTo?: string;
+  reqOptions?: ReqOption[];
+  escalatedOptions?: string[];
+  requesterId?: string;
 }
 export interface OutputRecord extends OutputDraft {
   id: string;
@@ -36,6 +46,11 @@ export class OutputRecordError extends Error { readonly code = 'OUTPUT_RECORD'; 
 const directory = (): string => path.join(dataDir(), 'outputs');
 const validId = (id: string): boolean => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === 'string' && !!item.trim());
+const validReqOptions = (value: unknown): value is ReqOption[] =>
+  Array.isArray(value) && value.length <= 5 && value.every(item =>
+    !!item && typeof item === 'object' && typeof (item as ReqOption).label === 'string' && !!(item as ReqOption).label.trim()
+    && typeof (item as ReqOption).summary === 'string' && !!(item as ReqOption).summary.trim());
+
 function validateDraft(draft: OutputDraft): void {
   if (!draft || !OUTPUT_STAGES.includes(draft.stage) || typeof draft.title !== 'string' || !draft.title.trim()
     || typeof draft.summary !== 'string' || typeof draft.detail !== 'string' || (!draft.summary.trim() && !draft.detail.trim())
@@ -47,6 +62,9 @@ function validateDraft(draft: OutputDraft): void {
     || (draft.sheetNote !== undefined && (typeof draft.sheetNote !== 'string' || !draft.sheetNote.trim()))
     || (draft.escalatable !== undefined && typeof draft.escalatable !== 'boolean')
     || (draft.escalatedTo !== undefined && (typeof draft.escalatedTo !== 'string' || !draft.escalatedTo.trim()))
+    || (draft.reqOptions !== undefined && !validReqOptions(draft.reqOptions))
+    || (draft.escalatedOptions !== undefined && !strings(draft.escalatedOptions))
+    || (draft.requesterId !== undefined && (typeof draft.requesterId !== 'string' || !draft.requesterId.trim()))
     || ['project', 'sourceRef'].some(key => draft[key as 'project' | 'sourceRef'] !== undefined && typeof draft[key as 'project' | 'sourceRef'] !== 'string')) throw new OutputRecordError('回复记录内容不合法');
 }
 
@@ -122,6 +140,27 @@ export function markOutputEscalated(id: string, targetLabel: string): OutputReco
     if (!record) throw new OutputRecordError('回复记录不存在');
     if (record.escalatedTo) return record;
     const next: OutputRecord = { ...record, escalatedTo: targetLabel.trim() };
+    writeOutputJson(file, next);
+    return next;
+  });
+}
+
+export function markOutputReqOptionEscalated(id: string, optionLabel: string): OutputRecord {
+  if (!validId(id) || typeof optionLabel !== 'string' || !optionLabel.trim()) throw new OutputRecordError('方案标识不合法');
+  const file = path.join(directory(), `${id}.json`);
+  if (!fs.existsSync(file)) throw new OutputRecordError('回复记录不存在');
+  return withOutputLock(`${file}.lock`, () => {
+    const record = readOutputRecord(id);
+    if (!record) throw new OutputRecordError('回复记录不存在');
+    const clean = optionLabel.trim();
+    const prev = record.escalatedOptions ?? [];
+    const escalatedOptions = prev.includes(clean) ? prev : [...prev, clean];
+    const allDone = (record.reqOptions ?? []).length > 0 && (record.reqOptions ?? []).every(o => escalatedOptions.includes(o.label));
+    const next: OutputRecord = {
+      ...record,
+      escalatedOptions,
+      ...(allDone ? { escalatedTo: `产品需求（已转：${escalatedOptions.join('、')}）` } : {}),
+    };
     writeOutputJson(file, next);
     return next;
   });

@@ -1,4 +1,4 @@
-import { readLastRunFor, runByCard } from '../../followup.js';
+import { readInterruptedRunFor, readLastRunFor, runByCard } from '../../followup.js';
 import { type ChatRef, chatIdOf, rootIdOf } from '../../ports.js';
 import { resolveProject } from '../../projects.js';
 import { readSticky } from '../../sticky.js';
@@ -16,11 +16,11 @@ export async function handle(ctx: DaemonContext, c: CommandOf<'followup'>, sende
     const chatId = chatIdOf(chat);
     // 本群的项目：绑定（/bind）优先，其次粘性（/use）——2026-09-14 真机：/use odoo-product 后一句「分析下这个问题」仍续回 lakeghost
     const bound = ctx.projects.find((p) => p.chatId === chatId) ?? (chatId ? readSticky(chatId, ctx.projects) : null);
-    const last = chatId ? readLastRunFor(chatId) : null;
+    const last = chatId ? (readInterruptedRunFor(chatId) ?? readLastRunFor(chatId)) : null;
     if (bound && last && last.project !== bound.alias) {
       log(`本群当前项目 ${bound.alias}，上次会话属于 ${last.project}：这句按新任务在 ${bound.alias} 上执行`);
       await port.notify('执行', `本群当前项目是 **${bound.alias}**，上次会话属于 ${last.project}，这句按新任务在 ${bound.alias} 上执行。`, chat);
-      await runHandle(ctx, { kind: 'run', text: c.text, project: bound.alias, sideEffect: c.sideEffect }, sender, chat);
+      await runHandle(ctx, { kind: 'run', text: c.text, project: bound.alias, sideEffect: c.sideEffect, messageId: c.messageId, quotedMessageId: c.quotedMessageId }, sender, chat);
       return;
     }
   }
@@ -57,5 +57,5 @@ export async function handle(ctx: DaemonContext, c: CommandOf<'followup'>, sende
       }
     }
   }
-  await ctx.runFollowup(c.text, chat, c.quotedMessageId);
+  await ctx.runFollowup(c.text, chat, c.quotedMessageId, sender, c.messageId);
 }

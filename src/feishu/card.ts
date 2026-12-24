@@ -18,6 +18,21 @@ export interface CardAction {
   target?: 'req' | 'bug';
 }
 
+/** 仅真实飞书用户 open_id（ou_xxx）才渲染 @，自动排除定时任务（undefined）、未知发送者与单测占位符 */
+export function isFeishuUserOpenId(id: string | undefined): id is string {
+  return typeof id === 'string' && /^ou_[A-Za-z0-9_-]{3,}$/.test(id.trim());
+}
+
+/** 飞书互动卡片 lark_md 内的 @ 语法 */
+export function atCard(openId: string): string {
+  return `<at id=${openId.trim()}></at>`;
+}
+
+/** 飞书普通/富文本 post 消息内的 @ 语法 */
+export function atText(openId: string): string {
+  return `<at user_id="${openId.trim()}"></at>`;
+}
+
 export function bugActionCard(title: string, summary: string, key: string, actions: Array<{ label: string; action: string }>): Record<string, unknown> {
   return { config: { wide_screen_mode: true }, header: header(title, 'blue'), elements: [md(summary),
     ...(actions.length ? [{ tag: 'action', actions: actions.map(item => button(item.label, 'default', { kind: 'bug', key, answer: item.action })) }] : []),
@@ -43,9 +58,10 @@ function cardMarkdown(content: string): string {
       return line;
     }
     if (fence) return line;
-    const heading = /^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$/.exec(line);
+    const normalized = line.replace(/<at\s+user_id="([^"]+)"\s*><\/at>/g, '<at id=$1></at>');
+    const heading = /^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$/.exec(normalized);
     if (heading) return `**${heading[1].replace(/^\*\*(.*)\*\*$/, '$1')}**`;
-    return line.replace(/^(\s*)[-*+]\s+/, '$1• ');
+    return normalized.replace(/^(\s*)[-*+]\s+/, '$1• ');
   }).join('\n');
 }
 
@@ -207,16 +223,29 @@ export function statusCard(ticket: string, cursor: string, extra: string, timeli
 }
 
 /** 单次执行的结果卡片 */
-export function resultCard(title: string, body: string, footer?: string): Record<string, unknown> {
+export function resultCard(title: string, body: string, footer?: string, template: 'turquoise' | 'orange' | 'blue' | 'green' = 'turquoise'): Record<string, unknown> {
   const elements: Record<string, unknown>[] = [md(body)];
   if (footer) elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: footer }] });
-  return { config: { wide_screen_mode: true }, header: header(title, 'turquoise'), elements };
+  return { config: { wide_screen_mode: true }, header: header(title, template), elements };
+}
+
+function outputHeaderColor(record: OutputRecord): 'turquoise' | 'orange' {
+  if (record.stage !== 'answer') return 'turquoise';
+  if (!record.summary.trim()) return 'orange';
+  if (!record.sheetUrl && record.risks.length > 0 && /(?:拦截|失败|报错|阻断|未下架|异常|未修复|积压|用尽|耗尽|拒单)/.test(`${record.summary} ${record.risks.join(' ')}`)) {
+    return 'orange';
+  }
+  return 'turquoise';
 }
 
 /** 展示按钮只引用持久结果，不携带可被篡改的正文或审批状态。 */
 export function outputCards(record: OutputRecord, level: OutputLevel = record.level): Record<string, unknown>[] {
   const visible = record.summary && record.detail.length > 6000 ? { ...record, detail: `${record.detail.slice(0, 6000)}\n（详细材料过长，卡片显示前 6000 字；完整材料已保存）` } : record;
-  const body = cardMarkdown(renderOutput(visible, level, { includeTitle: false }));
+  const rawBody = cardMarkdown(renderOutput(visible, level, { includeTitle: false }));
+  const requesterPrefix = isFeishuUserOpenId(record.requesterId)
+    ? `${atCard(record.requesterId)}${record.stage === 'intake' && /^\*\*[^*\n]+\*\*\r?\n/.test(rawBody) ? '\n' : ' '}`
+    : '';
+  const body = `${requesterPrefix}${rawBody}`;
   // 按最终 JSON 文本的 UTF-8 字节分卡，风险与行动不截断。
   const chunks: string[] = [];
   let chunk = '';
@@ -228,7 +257,8 @@ export function outputCards(record: OutputRecord, level: OutputLevel = record.le
     bytes += size;
   }
   if (chunk) chunks.push(chunk);
-  const cards = chunks.map((text, i) => resultCard(chunks.length > 1 ? `${record.title}（${i + 1}/${chunks.length}）` : record.title, text));
+  const color = outputHeaderColor(record);
+  const cards = chunks.map((text, i) => resultCard(chunks.length > 1 ? `${record.title}（${i + 1}/${chunks.length}）` : record.title, text, undefined, color));
   const card = cards[0];
   const elements = card.elements as Record<string, unknown>[];
   if (record.sheetNote?.trim()) {
@@ -236,6 +266,8 @@ export function outputCards(record: OutputRecord, level: OutputLevel = record.le
   }
   if (record.escalatedTo?.trim()) {
     elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: `已转交：${record.escalatedTo.trim()}` }] });
+  } else if (record.escalatedOptions?.length) {
+    elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: `✅ 已转产品需求：${record.escalatedOptions.join('、')}` }] });
   }
   const actions: Record<string, unknown>[] = [];
   if (level === 'professional' || hasExpandableOutput(record)) {
@@ -247,10 +279,20 @@ export function outputCards(record: OutputRecord, level: OutputLevel = record.le
     actions.push(urlButton('📊 打开在线表格', record.sheetUrl.trim()));
   }
   if (record.stage === 'answer' && record.escalatable && !record.escalatedTo) {
-    actions.push(
-      button('📝 转产品需求', 'default', { kind: 'escalate', key: record.id, target: 'req' }),
-      button('🐞 报系统故障', 'default', { kind: 'escalate', key: record.id, target: 'bug' }),
-    );
+    const allReqOpts = record.reqOptions ?? [];
+    const doneSet = new Set(record.escalatedOptions ?? []);
+    const remainingReqOpts = allReqOpts.filter(o => !doneSet.has(o.label));
+    if (allReqOpts.length >= 2) {
+      if (remainingReqOpts.length > 0) {
+        const btnLabel = doneSet.size > 0
+          ? `📝 选择其余方案转需求（${remainingReqOpts.length}）`
+          : `📝 选择方案转需求（${remainingReqOpts.length}）`;
+        actions.push(button(btnLabel, 'default', { kind: 'escalate', key: record.id, target: 'req' }));
+      }
+    } else if (!doneSet.size) {
+      actions.push(button('📝 转产品需求', 'default', { kind: 'escalate', key: record.id, target: 'req' }));
+    }
+    actions.push(button('🐞 报系统故障', 'default', { kind: 'escalate', key: record.id, target: 'bug' }));
   }
   if (actions.length) elements.push({ tag: 'action', actions });
   const base = process.env.PREVIEW_BASE_URL?.trim().replace(/\/+$/, '');

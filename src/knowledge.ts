@@ -83,16 +83,18 @@ export function filterByProject(all: KnowledgeEntry[], project?: string): Knowle
   });
 }
 
-const RND_PROCESS_RULE_RE = /\b(?:30-review|40-acceptance|20-plan|10-prd|00-intake|90-retro|95-delivery|worktree|git\s+diff)\b|评审的[『「]?独立性|前序\s*BLOCK|验收检查单|验收阶段|未合并分支|PRD\s*中任何具体访问地址/i;
+const RND_PROCESS_RULE_RE = /\b(?:30-review|40-acceptance|20-plan|10-prd|00-intake|90-retro|95-delivery|worktree|git\s+diff|git\s+push|merge_request|glab|playwright|vitest|jest|robfig\/cron)\b|评审的[『「]?独立性|前序\s*BLOCK|验收检查单|验收阶段|未合并分支|PRD\s*中任何具体访问地址|创建\s*MR\b|变异验证|回归测试要覆盖|实现阶段[:：]|评审\/修复阶段/i;
 
 /**
- * 面向非技术业务人员的日常 /run 查库与排障：过滤掉纯研发工单阶段纪律（如评审独立性、验收检查单、worktree 比较端），
- * 只保留领域/数据/系统踩坑与项目常识，避免 2000+ 字符研发流程规则冲淡单点快查提示词。
+ * 面向非技术业务人员的日常 /run 查库与排障：
+ * 1. 指定 currentProject 时严格只保留归属当前业务项目（或未标项目）的领域/数据经验，隔离其他项目的 Go/前端工程经验；
+ * 2. 过滤掉纯研发工单阶段纪律、提 MR、写单测与变异验证等写码规则，避免上千字符无关研发规则冲淡单点快查提示词。
  */
-export function filterForBusinessRun(all: KnowledgeEntry[]): KnowledgeEntry[] {
+export function filterForBusinessRun(all: KnowledgeEntry[], currentProject?: string): KnowledgeEntry[] {
   return all.filter((e) => {
+    if (currentProject && e.project && e.project !== currentProject) return false;
     if (e.scope === '流程' || e.kind === '流程改进') return false;
-    if (RND_PROCESS_RULE_RE.test(`${e.title} ${e.tags.join(' ')}`)) return false;
+    if (RND_PROCESS_RULE_RE.test(`${e.title} ${e.tags.join(' ')} ${e.practice}`)) return false;
     return true;
   });
 }

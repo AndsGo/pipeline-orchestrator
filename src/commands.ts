@@ -32,9 +32,9 @@ export type Command =
    * sideEffect：分类器判断这句话要求的是有对外副作用的动作（部署/推送/发布…）。
    * 闸门不能只认斜杠语法——"帮我把镜像推一下"同样能拿着 Bash 把 latest 推上去。
    */
-  | { kind: 'run'; project?: string; text: string; sideEffect?: boolean }
+  | { kind: 'run'; project?: string; text: string; sideEffect?: boolean; messageId?: string; quotedMessageId?: string }
   /** 续聊：回复上一次 /run 的收尾问题，新会话拼上次输出接着办（见 followup.ts） */
-  | { kind: 'followup'; text: string; quotedMessageId?: string; /** 续聊也可能要求部署/推送：闸门同 run */ sideEffect?: boolean }
+  | { kind: 'followup'; text: string; quotedMessageId?: string; messageId?: string; /** 续聊也可能要求部署/推送：闸门同 run */ sideEffect?: boolean }
   /** 群内接入新项目（2026-08-31 用户在群里问「可以在对话中添加吗」——此前只有终端向导） */
   | { kind: 'addproject'; alias: string; repo: string; prefix: string; gitlab?: string; jenkins?: string; wiki?: string }
   /** 项目粘性：本群后续消息默认按该项目处理（不带别名 = 查看当前）；见 sticky.ts 头注 */
@@ -48,20 +48,20 @@ export type Command =
 export function isReqPoolQuery(text: string): boolean {
   const t = text.trim();
   if (!t || t.length > 80) return false;
-  if (/(?:放|进|入|加|记|写|转|收|丢|塞)(?:进|入|到)?需求池|提(个|一个|一条)?新?需求|整理成(一个|一条)?需求|(记|写|转|放|收)(成|进|到|为)(一个|一条)?需求/.test(t)) {
+  if (/(?:放|进|入|加|记|写|转|收|丢|塞)(?:进|入|到)?需求池|(?:提|增加|新增|加|补|建|创建)(?:个|一个|一条)?新?需求|整理成(?:一个|一条)?需求|(?:记|写|转|放|收)(?:成|进|到|为)(?:一个|一条)?需求/.test(t)) {
     return false;
   }
-  return /(?:查看|看看|看下|查下|查一下|获取|列出|盘点|分析|统计|汇总).{0,24}(?:需求池|(?:未完成|待办|还没做|未关闭|进行中)的?需求)|需求池(?:里|中|内)?.{0,12}(?:有(?:哪些|那些|什么|多少)|清单|列表|状态|情况)|^(?:未完成|待办|现有)的?需求(?:有哪些|清单|列表)?[?？。!！\s]*$/.test(t);
+  return /(?:查看|看看|看下|查下|查一下|获取|列出|盘点|分析|统计|汇总).{0,24}(?:需求池|(?:未完成|未实现|没有实现|待办|还没做|未关闭|进行中)的?需求|(?:工单|系统|池子?)(?:中|里|内)?的?需求.*(?:未|没))|需求池(?:里|中|内)?.{0,12}(?:有(?:哪些|那些|什么|多少)|清单|列表|状态|情况)|(?:工单|系统|目前|现在)(?:中|里|内)?的?需求.{0,12}(?:还有)?(?:哪些|那些).*(?:未|没)|^(?:未完成|未实现|待办|现有)的?需求(?:有哪些|清单|列表)?[?？。!！\s]*$/.test(t);
 }
 
 /**
  * 明确要把话题里聊的东西整理成需求进池（会话话题里只认这种说法，猜出来的 req 按续聊，见 threads.routeInThread）。
- * 必须带明确收录/创建动词，排除「需求池里有哪些需求」这类盘点查询句（2026-12-21 真机误建 REQ-017）。
+ * 必须带明确收录/创建动词（含「增加一个需求 / 新增需求」），排除「需求池里有哪些需求」这类盘点查询句。
  */
 export function asksToCreateReq(text: string): boolean {
   if (isReqPoolQuery(text)) return false;
   if (/需求池(?:里|中|内)?.{0,12}(?:有(?:哪些|那些|什么|多少)|清单|列表|状态|情况)/.test(text)) return false;
-  return /(?:放|进|入|加|记|写|转|提|收|丢|塞)(?:进|入|到)?需求池|提(个|一个|一条)?新?需求|整理成(一个|一条)?需求|(记|写|转|放|收)(成|进|到|为)(一个|一条)?需求/.test(text);
+  return /(?:放|进|入|加|记|写|转|提|收|丢|塞)(?:进|入|到)?需求池|(?:提|增加|新增|加|补|建|创建)(?:个|一个|一条)?新?需求|整理成(?:一个|一条)?需求|(?:记|写|转|放|收)(?:成|进|到|为)(?:一个|一条)?需求/.test(text.trim());
 }
 
 /** 分类器需要的工单现场：知道跑到哪、在等什么，同一句话才能路由对 */
@@ -236,12 +236,16 @@ export function extractRepo(text: string): { repo?: string; rest: string } {
   return { repo: m[1], rest: text.slice(m[0].length).replace(/^[.。,，:：\s]+/, '').trim() };
 }
 
-/** 斜杠命令解析（确定性优先，零成本） */
+/** 斜杠命令解析（确定性优先，零成本；兼容 `/req：内容`、`/bug: 内容` 等中英文冒号分隔写法） */
 export function parseSlash(text: string): Command | null {
   const t = text.trim();
   if (!t.startsWith('/')) return null;
-  const [cmd, ...rest] = t.slice(1).split(/\s+/);
-  const arg = unwrap(rest.join(' '));
+  const m = /^\/([A-Za-z][\w-]*)(?:[\s:：]+([\s\S]*))?$/.exec(t);
+  if (!m) return { kind: 'unknown', text: t };
+  const cmd = m[1];
+  const rawRest = (m[2] ?? '').trim();
+  const rest = rawRest ? rawRest.split(/\s+/) : [];
+  const arg = unwrap(rawRest);
   const first = unwrap(rest[0] ?? '') || undefined;
   const others = rest.slice(1);
   const ticketOk = first && looksLikeTicket(first) ? first : undefined;

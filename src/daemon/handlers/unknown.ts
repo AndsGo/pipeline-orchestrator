@@ -6,7 +6,7 @@ import type { CommandOf, DaemonContext } from '../context.js';
 /** 「你是不是在回复刚才的执行结果」只在结果刚出来不久时猜 */
 export const GUESS_TTL_MS = 2 * 3600_000;
 
-export async function handle(ctx: DaemonContext, c: CommandOf<'unknown'>, _sender: string, chat?: ChatRef): Promise<void> {
+export async function handle(ctx: DaemonContext, c: CommandOf<'unknown'>, sender: string, chat?: ChatRef): Promise<void> {
   const { port } = ctx;
   // 斜杠命令拼错：给最接近的候选，把「名字打错」和「真没这个命令」区分开（/dashborad 实测，2026-09-01）
   if (c.text.trim().startsWith('/')) {
@@ -31,7 +31,7 @@ export async function handle(ctx: DaemonContext, c: CommandOf<'unknown'>, _sende
       chat,
     );
     if (pick === CONT) {
-      await ctx.runFollowup(c.text, chat);
+      await ctx.runFollowup(c.text, chat, undefined, sender);
       return;
     }
     await port.notify('指令', '好，这句已忽略。要下指令可用斜杠命令（/help 看用法）。', chat);

@@ -34,6 +34,7 @@ export interface StageResult {
 /** claude -p --output-format json 的信封（只声明编排需要的字段） */
 export interface Envelope {
   observedModel?: string;
+  subtype?: string;
   is_error: boolean;
   num_turns: number;
   total_cost_usd: number;

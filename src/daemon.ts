@@ -457,6 +457,8 @@ async function handleMessage(m: IncomingMessage, th: ThreadRec | null): Promise<
 
   try {
     if (cmd.kind === 'bug') cmd = { ...cmd, messageId: m.messageId, quotedMessageId: m.quotedMessageId, reportedAt: m.reportedAt, attachments: m.attachments };
+    else if (cmd.kind === 'run') cmd = { ...cmd, messageId: m.messageId, quotedMessageId: m.quotedMessageId };
+    else if (cmd.kind === 'followup') cmd = { ...cmd, messageId: m.messageId, quotedMessageId: cmd.quotedMessageId ?? m.quotedMessageId };
     await handleCommand(cmd, m.sender, origin);
   } catch (e) {
     log(`指令处理失败：${(e as Error).message}`);
@@ -530,7 +532,7 @@ const ctx: DaemonContext = {
   envFile: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.env'),
   startTicket,
   execAdhoc: (project, commandText, corePrompt, slashRisks, chain, opts) => execAdhoc(ctx, project, commandText, corePrompt, slashRisks, chain, opts),
-  runFollowup: (reply, chat, quotedMessageId) => runFollowup(ctx, reply, chat, quotedMessageId),
+  runFollowup: (reply, chat, quotedMessageId, requester, sourceMessageId) => runFollowup(ctx, reply, chat, quotedMessageId, requester, sourceMessageId),
   draftRequirementFromChat: (project, last) => draftRequirementFromChat(ctx, project, last),
 };
 log(`daemon 就绪：并发上限 ${cfg.maxConcurrency}，项目 ${describeProjects(projects)}（默认 ${cfg.defaultProject}）`);

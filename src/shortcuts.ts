@@ -8,6 +8,7 @@ import type { DaemonContext } from './daemon/context.js';
 import { freezeExecution, type ExecutionSnapshot } from './engine/configuration.js';
 import { engineFor } from './engine/index.js';
 import { MAX_EXPORT_SHEETS, type SheetRef } from './feishu/sheet.js';
+import { atText, isFeishuUserOpenId } from './feishu/card.js';
 import { readLastRunFor, rememberRunCard, saveLastRunFor, stripQuote, type LastRun, withRound } from './followup.js';
 import { collectOutbox, outboxDir } from './outbox.js';
 import { resolveOutput } from './output/configuration.js';
@@ -347,6 +348,8 @@ export async function executeShortcut(
     titleOverride?: string;
     scheduledSlot?: string;
     scheduleLabel?: string;
+    requester?: string;
+    sourceMessageIds?: string[];
     runner?: (project: Project, spec: ShortcutSpec, envVars: Record<string, string>) => Promise<ShortcutScriptOutput>;
     sheetWriter?: typeof runSheetWorker;
   },
@@ -355,6 +358,8 @@ export async function executeShortcut(
   const t0 = Date.now();
   const chatId = chatIdOf(opts.chat);
   const rootId = rootIdOf(opts.chat);
+  const requesterId = !opts.scheduledSlot && isFeishuUserOpenId(opts.requester) ? opts.requester.trim() : undefined;
+  const mentionText = requesterId ? `${atText(requesterId)} ` : '';
   const savedState = readShortcutState(project.alias, spec);
   const useSheet = spec.useSheet !== false;
   const boundSheet = useSheet
@@ -407,6 +412,7 @@ export async function executeShortcut(
         cwd: project.repo,
         prompt: interpretPrompt,
         tools: '',
+        noTools: true,
         model: process.env.PIPELINE_RUN_MODEL ?? 'sonnet',
         maxTurns: 2,
         budgetUsd: 0.5,
@@ -473,6 +479,7 @@ export async function executeShortcut(
       : undefined;
     const draft: OutputDraft = {
       ...draftBase,
+      ...(requesterId ? { requesterId } : {}),
       ...(sheet?.url ? { sheetUrl: sheet.url } : {}),
       ...(cleanCardNote ? { sheetNote: cleanCardNote } : {}),
     };
@@ -480,7 +487,7 @@ export async function executeShortcut(
     const resolution = resolveOutput(project.repo, 'answer');
     const mid = port.sendOutput
       ? await port.sendOutput(draft, opts.chat, resolution)
-      : await port.sendResult(draft.title, renderOutput(createOutputRecord(draft, { chatId, rootId }, resolution)), undefined, opts.chat);
+      : await port.sendResult(draft.title, `${mentionText}${renderOutput(createOutputRecord(draft, { chatId, rootId }, resolution))}`, undefined, opts.chat);
 
     if (sheetFailed && sheetNote) {
       await port.notify('执行', sheetNote, opts.chat);
@@ -540,6 +547,9 @@ export async function executeShortcut(
     if (rootId && chatId) rememberThreadRun(rootId, chatId, rec);
     else if (chatId) saveLastRunFor(chatId, rec);
     if (mid) rememberRunCard(mid, rec);
+    for (const srcMid of opts.sourceMessageIds ?? []) {
+      if (srcMid) rememberRunCard(srcMid, rec);
+    }
 
     updateShortcutState(project.alias, spec.id, {
       sheet: sheet ?? savedState?.sheet,
@@ -553,7 +563,7 @@ export async function executeShortcut(
     return true;
   } catch (e) {
     log(`[shortcut:${project.alias}/${spec.id}] 失败：${(e as Error).message.slice(0, 200)}`);
-    await port.notify('执行', `${spec.title}执行失败：${(e as Error).message.slice(0, 240)}`, opts.chat);
+    await port.notify('执行', `${mentionText}${spec.title}执行失败：${(e as Error).message.slice(0, 240)}`, opts.chat);
     return false;
   } finally {
     if (!keepOutbox) {

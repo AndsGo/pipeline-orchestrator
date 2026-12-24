@@ -38,6 +38,8 @@ export interface LastRun {
   sessionId?: string;
   /** 该轮底层 CLI 实际消耗的工具/对话轮次：超水位后下一句提前切新会话，避免 --resume 70k+ 上下文触发本地模型吞吐悬崖 */
   toolTurns?: number;
+  /** 是否为中途中断/达到轮次上限尚未交付最终卡片的待续会话 */
+  interrupted?: boolean;
   execution?: import('./engine/configuration.js').ExecutionSnapshot;
   /** 本链条第一轮的用户原话：拼接降级时防止原始任务在第 2 轮后丢失 */
   origin?: string;
@@ -193,12 +195,48 @@ export function readLastRunFor(chat: string | undefined, now = Date.now(), ttlMs
   return (chat ? readLastRun(now, lastRunFileFor(chat), ttlMs) : null) ?? readLastRun(now, undefined, ttlMs);
 }
 
+/** 仅读指定群自己的主线指针（不回退全局，防止主线自动指代续聊跨群串台） */
+export function readChatLastRun(chat: string | undefined, now = Date.now(), ttlMs = FOLLOWUP_TTL_MS): LastRun | null {
+  return chat ? readLastRun(now, lastRunFileFor(chat), ttlMs) : null;
+}
+
+/** 中途中断/步数超限的待续会话有效期（30 分钟），独立存储不污染已完成的主线/话题指针 */
+export const INTERRUPTED_RUN_TTL_MS = 30 * 60 * 1000;
+
+function interruptedRunFileFor(chatId: string | undefined, rootId?: string): string | null {
+  const scope = rootId ? `thread_${rootId}` : chatId ? `chat_${chatId}` : null;
+  return scope ? path.join(dataDir(), `interrupted-run.${scope.replace(/[^A-Za-z0-9_-]/g, '_')}.json`) : null;
+}
+
+export function saveInterruptedRunFor(chatId: string | undefined, rootId: string | undefined, r: LastRun): void {
+  const file = interruptedRunFileFor(chatId, rootId);
+  if (!file) return;
+  saveLastRun({ ...r, interrupted: true }, file);
+}
+
+export function readInterruptedRunFor(chatId: string | undefined, rootId?: string, now = Date.now(), ttlMs = INTERRUPTED_RUN_TTL_MS): LastRun | null {
+  const file = interruptedRunFileFor(chatId, rootId);
+  return file ? readLastRun(now, file, ttlMs) : null;
+}
+
+export function clearInterruptedRunFor(chatId: string | undefined, rootId?: string): void {
+  const file = interruptedRunFileFor(chatId, rootId);
+  if (!file) return;
+  try {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  } catch {
+    /* ignore */
+  }
+}
+
 /** 引用附件的分隔标记（feishu/port.ts 把被引用消息的正文拼在用户原话后面） */
 export const QUOTE_MARK = '\n\n【用户引用的消息】';
+/** 子话题指代上文时按需回看的上下文分隔标记 */
+export const THREAD_LOOKBACK_MARK = '\n\n【本话题楼上刚补充的上下文】';
 
-/** 只留用户自己说的话：记录、日志、复述都不该带着引用附件（话题里每句都拖着根消息的引用，2026-09-11 真机确认卡因此不可读） */
+/** 只留用户自己说的话：记录、日志、复述都不该带着引用附件或楼上回看上下文 */
 export function stripQuote(text: string): string {
-  return text.split(QUOTE_MARK)[0].trim();
+  return text.split(QUOTE_MARK)[0].split(THREAD_LOOKBACK_MARK)[0].trim();
 }
 
 const SAVED_IMAGE_RE = /\[图片已保存：[^\]]+\]/g;
@@ -219,6 +257,7 @@ export function sanitizeUserDisplayText(text: string): string {
     return `[附图×${count}]\n`;
   });
   cleaned = cleaned.replace(/【用户引用的消息】/g, '【引用内容】');
+  cleaned = cleaned.replace(/【本话题楼上刚补充的上下文】[^\n]*/g, '【楼上上下文】');
   return cleaned.replace(/\n{3,}/g, '\n\n').trim();
 }
 
@@ -226,7 +265,7 @@ export function sanitizeUserDisplayText(text: string): string {
 export function cleanDisplayTitle(text: string, maxLen = 80): string {
   const sanitized = sanitizeUserDisplayText(text);
   const parts = sanitized
-    .split(/\n*【引用内容】\n*/)
+    .split(/\n*【(?:引用内容|楼上上下文)】\n*/)
     .map((s) => s.replace(/\s+/g, ' ').trim())
     .filter(Boolean);
   const own = parts[0] ?? '';

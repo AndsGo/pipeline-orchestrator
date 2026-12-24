@@ -10,7 +10,7 @@ import { executeShortcut, findProjectShortcut } from '../../shortcuts.js';
 import type { CommandOf, DaemonContext } from '../context.js';
 import { isBusinessAudience, isExplicitMutationRequest } from '../adhoc.js';
 
-export async function handle(ctx: DaemonContext, c: CommandOf<'run'>, _sender: string, chat?: ChatRef): Promise<void> {
+export async function handle(ctx: DaemonContext, c: CommandOf<'run'>, sender: string, chat?: ChatRef): Promise<void> {
   const { port, projects, cfg, log } = ctx;
   // 单次执行：低预算、不建工单、不进看板。工具里有 Bash——这不是只读通道，能跑测试也能跑部署脚本
   let project = resolveProject(projects, c.project);
@@ -43,12 +43,13 @@ export async function handle(ctx: DaemonContext, c: CommandOf<'run'>, _sender: s
   }
   // 记粘性：绑定群不记（群即项目），未绑定群沿用这次的归属
   if (chat && !projects.some((p) => p.chatId === chatIdOf(chat))) writeSticky(chatIdOf(chat)!, project.alias);
+  const sourceMessageIds = [c.messageId, c.quotedMessageId].filter((id): id is string => Boolean(id?.trim()));
   const isSlashCmd = isProjectSlashCommand(c.text);
   if (!isSlashCmd) {
     const shortcut = findProjectShortcut(project, c.text);
     if (shortcut) {
       log(`/run 命中项目快捷任务 ${project.alias}/${shortcut.id}`);
-      await executeShortcut(ctx, project, shortcut, { commandText: c.text, chat });
+      await executeShortcut(ctx, project, shortcut, { commandText: c.text, chat, requester: sender, sourceMessageIds });
       return;
     }
   }
@@ -116,5 +117,5 @@ export async function handle(ctx: DaemonContext, c: CommandOf<'run'>, _sender: s
   if (kbBrief) log(`  注入知识提示 ${kbBrief.split('\n').filter((l) => l.startsWith('- **')).length} 条`);
   if (glBrief) log(`  注入术语 ${glBrief.split('\n').filter((l) => l.startsWith('- 「')).length} 条`);
   const brief = [glBrief, kbBrief].filter(Boolean).join('\n');
-  await ctx.execAdhoc(project, c.text, `${brief ? `${brief}\n---\n` : ''}${c.text}`, slashRisks, 0, { chat });
+  await ctx.execAdhoc(project, c.text, `${brief ? `${brief}\n---\n` : ''}${c.text}`, slashRisks, 0, { chat, requester: sender, sourceMessageIds });
 }

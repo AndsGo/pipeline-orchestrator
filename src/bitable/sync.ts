@@ -132,8 +132,8 @@ export async function fetchKnowledgeBrief(
     const all = await board.listKnowledge();
     const words = keywords(query);
     const basePool = filterByProject(activeOnly(all), project);
-    const pool = opts?.businessAudience ? filterForBusinessRun(basePool) : basePool;
-    const minScore = opts?.businessAudience ? 2 : 1;
+    const pool = opts?.businessAudience ? filterForBusinessRun(basePool, project) : basePool;
+    const minScore = opts?.businessAudience ? 3 : 1;
     const hits = pool
       .map((e) => ({ e, s: scoreEntry(e, words) }))
       .filter((x) => x.s >= minScore)

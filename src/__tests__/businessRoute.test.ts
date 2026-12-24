@@ -7,6 +7,7 @@ import {
   composeBusinessDiagnosticGuard,
   execAdhoc,
   extractMeaningfulTextClues,
+  isContextMissingAskBack,
   isExplicitScopeOrExportRequest,
   isMetaChitchatQuery,
   runFollowup,
@@ -14,16 +15,28 @@ import {
 import {
   composeBusinessGuide,
   handleOutputEscalation,
+  isContinuePreviousRequest,
   isDefaultRunRouteEnabled,
+  isMainChatReferentialFollowup,
   isPureGreetingOrHelp,
   routeBusinessMessage,
 } from '../daemon/businessRoute.js';
 import type { DaemonContext } from '../daemon/context.js';
+import { CliExecutionError } from '../engine/errors.js';
 import { engineFor } from '../engine/index.js';
-import { outputCard, type CardAction } from '../feishu/card.js';
-import { FeishuPort } from '../feishu/port.js';
-import { cleanDisplayTitle, rememberRunCard, sanitizeUserDisplayText, type LastRun } from '../followup.js';
-import { bindOutputMessage, createOutputRecord, readOutputRecord } from '../output/records.js';
+import { outputCard, resultCard, type CardAction } from '../feishu/card.js';
+import { handle as handleRunCommand } from '../daemon/handlers/run.js';
+import {
+  FeishuPort,
+  filterThreadLookbackItems,
+  isThreadChitchatNoise,
+  MAIN_CHAT_LOOKBACK_WINDOW_MS,
+  needsMainChatExplicitLookback,
+  needsThreadContextLookback,
+} from '../feishu/port.js';
+import { cleanDisplayTitle, readChatLastRun, readInterruptedRunFor, rememberRunCard, runByCard, sanitizeUserDisplayText, saveLastRunFor, type LastRun } from '../followup.js';
+import { deriveBusinessCardTitle, formatScannableBusinessSummary, normalizeBusinessActionsAndReqOptions } from '../output/presentation.js';
+import { bindOutputMessage, createOutputRecord, listOutputRecords, readOutputRecord, renderOutput } from '../output/records.js';
 import type { Project } from '../projects.js';
 import { listReqs } from '../requirements.js';
 import { Semaphore } from '../semaphore.js';
@@ -404,7 +417,7 @@ describe('Business-first deterministic /run routing, escalation, and image fallb
     expect(runText.mock.calls[1][0].prompt).toContain('严禁对任何图片路径调用 Read');
     expect(sentDrafts).toHaveLength(1);
     expect(sentDrafts[0]).toMatchObject({
-      title: '执行结果 · odoo-product',
+      title: '已查生产库：ALJ010476 确实已有外包装图，… · odoo-product',
       summary: '已查生产库：ALJ010476 确实已有外包装图，报错原因是刊登快照缓存未刷新，重推即可恢复。',
       escalatable: true,
     });
@@ -568,5 +581,570 @@ describe('Business-first deterministic /run routing, escalation, and image fallb
     expect(rolloverCall.prompt).toContain('会话已到期重开');
     expect(rolloverCall.prompt).toContain('交接锚点：{"desc_blocked":["ALD030713"]}');
     expect(rolloverCall.prompt).toContain('【业务单点快查纪律】');
+  });
+
+  it('formats scannable headlines/summaries, pops option chooser when escalating multi-option cards, and filters thread lookback noise', async () => {
+    // 1. Scannable headline & summary break + inline /req cleanup
+    const denseSummary = '能同步，而且不需要额外同步动作：新建刊登页直接读图库中心的数据。但能不能被选用有时间差：图片要先完成侵权检测且结果为低风险才能被选中。所以刚传的图要等检测出结果后刷新重选即可。';
+    const formatted = formatScannableBusinessSummary(denseSummary);
+    expect(formatted).toContain('**能同步，而且不需要额外同步动作：新建刊登页直接读图库中心的数据。**\n');
+    expect(deriveBusinessCardTitle('odoo-product', denseSummary)).toBe('能同步，而且不需要额外同步动作 · odoo-product');
+
+    const cleanedActions = normalizeBusinessActionsAndReqOptions([
+      '1. 是否统一选图弹窗：可发「/req 新增刊登选图弹窗仅显示检测完成且低风险的图库图」',
+      '2. 若需保留未检图：发 /req：新增刊登选图弹窗支持未检图置灰展示并提示检测中',
+    ]);
+    expect(cleanedActions.actions[0]).not.toMatch(/^1\./);
+    expect(cleanedActions.actions[0]).not.toContain('/req');
+    expect(cleanedActions.reqOptions).toHaveLength(2);
+
+    // 2. Multi-option escalation pops chooser card for the operator before creating REQ
+    const multiRecord = createOutputRecord({
+      repo: repoDir,
+      project: 'odoo-product',
+      stage: 'answer',
+      title: '新增刊登选图筛选口径 · odoo-product',
+      summary: '**前后端选图口径不一致。**\n- 存在两种改动方案',
+      detail: '详细代码定位',
+      risks: ['未修复前选未检图会被提交拦截'],
+      actions: cleanedActions.actions,
+      evidence: ['aliexpress_listing_new.js:3359'],
+      escalatable: true,
+      reqOptions: [
+        { label: '方案A：仅显示低风险图（推荐）', summary: '新增刊登选图弹窗与提交校验统一，仅显示检测完成且低风险的图库图' },
+        { label: '方案B：未检图置灰展示', summary: '新增刊登选图弹窗保留未检图但置灰不可勾选并标注检测状态' },
+      ],
+    }, { chatId: 'oc_biz', rootId: 'om_multi_thread' });
+    bindOutputMessage(multiRecord.id, 'om_multi_msg');
+
+    const multiCard = outputCard(multiRecord);
+    expect((multiCard.header as { template: string }).template).toBe('orange');
+    expect(JSON.stringify(multiCard.elements)).toContain('📝 选择方案转需求（2）');
+
+    const chooseOption = vi.fn(async (_t: string, _q: string, options: string[]) => options[1]); // pick 方案B
+    const refreshOutputCard = vi.fn(async () => true);
+    const ctx = {
+      projects,
+      cfg: { defaultProject: 'odoo-product', maxConcurrency: 2 },
+      MAIN_CHAT: 'oc_main',
+      port: {
+        chooseOption,
+        refreshOutputCard,
+        openThread: vi.fn(async () => 'om_new_req_root'),
+        notify: vi.fn(async () => {}),
+      },
+      sem: new Semaphore(1),
+      active: new Map(),
+      adhoc: [],
+      log: vi.fn(),
+      execAdhoc: vi.fn(async () => true),
+    } as unknown as DaemonContext;
+
+    await handleOutputEscalation(
+      ctx,
+      { kind: 'escalate', key: multiRecord.id, target: 'req' } as CardAction,
+      'ou_operator_1',
+      { chatId: 'oc_biz', messageId: 'om_multi_msg' },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(chooseOption).toHaveBeenCalledTimes(1);
+    expect(refreshOutputCard).toHaveBeenCalledWith(multiRecord.id);
+    const createdReqs = listReqs();
+    expect(createdReqs).toHaveLength(1);
+    expect(createdReqs[0].raw).toContain('方案B：未检图置灰展示');
+    // Option A still remains selectable on the updated card!
+    const refreshedRecord = readOutputRecord(multiRecord.id)!;
+    expect(refreshedRecord.escalatedOptions).toEqual(['方案B：未检图置灰展示']);
+    expect(JSON.stringify(outputCard(refreshedRecord).elements)).toContain('📝 选择其余方案转需求（1）');
+
+    // 3. 4-stage Thread Lookback Funnel: triggers only on unquoted referential prompts and filters chatter/stale/bot noise
+    expect(needsThreadContextLookback('分析下上面这个问题', false)).toBe(true);
+    expect(needsThreadContextLookback('看下楼上说的报错', false)).toBe(true);
+    expect(needsThreadContextLookback('分析下上面这个问题', true)).toBe(false); // already has explicit quote
+    expect(needsThreadContextLookback('新增刊登页面获取图库中心图片的筛选逻辑', false)).toBe(false); // self-contained
+    expect(needsThreadContextLookback('分析下 ALX060129 报错', false)).toBe(false); // already has SPU code
+
+    expect(isThreadChitchatNoise('收到')).toBe(true);
+    expect(isThreadChitchatNoise('OK！')).toBe(true);
+    expect(isThreadChitchatNoise('+1')).toBe(true);
+    expect(isThreadChitchatNoise('[微笑][强]')).toBe(true);
+    expect(isThreadChitchatNoise('/list')).toBe(true);
+    expect(isThreadChitchatNoise('传到图库中心的图片能同步到新建刊登的图库吗，什么时候能同步过去')).toBe(false);
+
+    const nowMs = Date.parse('2026-12-24T06:00:15.000Z');
+    const filtered = filterThreadLookbackItems(
+      [
+        { message_id: 'om_curr', msg_type: 'text', create_time: String(nowMs), sender: { id: 'ou_mgr', sender_type: 'user' }, body: { content: JSON.stringify({ text: '@_user_1 分析下上面这个问题' }) } },
+        { message_id: 'om_noise_1', msg_type: 'text', create_time: String(nowMs - 15_000), sender: { id: 'ou_c2', sender_type: 'user' }, body: { content: JSON.stringify({ text: '收到，好的' }) } },
+        { message_id: 'om_colleague_q', msg_type: 'text', create_time: String(nowMs - 45_000), sender: { id: 'ou_c1', sender_type: 'user' }, body: { content: JSON.stringify({ text: '传到图库中心的图片能同步到新建刊登的图库吗，什么时候能同步过去' }) } },
+        { message_id: 'om_bot_card', msg_type: 'interactive', create_time: String(nowMs - 60_000), sender: { id: 'cli_bot', sender_type: 'app' }, body: { content: '{"title":"执行结果"}' } },
+        { message_id: 'om_stale_2d_ago', msg_type: 'text', create_time: String(nowMs - 48 * 3600_000), sender: { id: 'ou_c1', sender_type: 'user' }, body: { content: JSON.stringify({ text: '新建刊登 ALX060129 怎么回事' }) } },
+      ],
+      { currentMessageId: 'om_curr', rootId: 'om_root', nowMs },
+    );
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0].messageId).toBe('om_colleague_q');
+    expect(filtered[0].text).toBe('传到图库中心的图片能同步到新建刊登的图库吗，什么时候能同步过去');
+  });
+
+  it('mentions requester ONLY on final result/error delivery in Feishu layer without polluting persisted records', async () => {
+    const sentMessages: Array<{ msg_type: string; content: string }> = [];
+    const fakeClient = {
+      im: {
+        message: {
+          create: vi.fn(async (req: { data: { msg_type: string; content: string } }) => {
+            sentMessages.push(req.data);
+            return { data: { message_id: `om_msg_${sentMessages.length}` } };
+          }),
+          reply: vi.fn(async (req: { data: { msg_type: string; content: string } }) => {
+            sentMessages.push(req.data);
+            return { data: { message_id: `om_reply_${sentMessages.length}` } };
+          }),
+          patch: vi.fn(async () => ({})),
+        },
+      },
+    };
+    const port = Object.assign(Object.create(FeishuPort.prototype), {
+      client: fakeClient,
+      cfg: { appId: 'a', appSecret: 's', chatId: 'oc_biz' },
+      pending: new Map(),
+      pendingGates: new Map(),
+      pendingCommands: new Map(),
+      outputByMessage: new Map(),
+      routeChat: () => 'oc_biz',
+      routeThread: () => undefined,
+      quietMain: () => false,
+    }) as FeishuPort;
+
+    const runText = vi.fn().mockResolvedValueOnce({
+      text: [
+        '```output-result',
+        JSON.stringify({
+          headline: '侵权SPU下架同步排查',
+          summary: '会自动同步下架，无需手工干预。',
+          detail: '详细日志核查正常。',
+          risks: [],
+          actions: [],
+          evidence: ['listing_sync_queue 状态 done'],
+        }),
+        '```',
+      ].join('\n'),
+      costUsd: 0.04,
+      costStatus: 'reported',
+      turns: 2,
+      isError: false,
+      sessionId: 'sess_at_1',
+      execution: {
+        profile: { cli: 'claude', modelSource: 'orchestrator' },
+        command: 'claude',
+        model: 'sonnet',
+        source: 'default',
+        configRevision: 1,
+      },
+    });
+    vi.mocked(engineFor).mockReturnValue({ name: 'claude', runText } as unknown as ReturnType<typeof engineFor>);
+
+    const ctx: DaemonContext = {
+      projects,
+      cfg: { defaultProject: 'odoo-product', maxConcurrency: 2 },
+      MAIN_CHAT: 'oc_main',
+      port,
+      log: vi.fn(),
+      active: new Map(),
+      sem: new Semaphore(1),
+      adhoc: [],
+      startedAt: Date.now(),
+      boardOn: false,
+      envFile: path.join(tmpRoot, '.env'),
+      startTicket: vi.fn(async () => ''),
+      execAdhoc: (p, cmd, core, risks, chain, opts) => execAdhoc(ctx, p, cmd, core, risks, chain, opts),
+      runFollowup: (reply, chat, quotedId, requester) => runFollowup(ctx, reply, chat, quotedId, requester),
+      draftRequirementFromChat: vi.fn(async () => null),
+    };
+
+    // 1. Main-chat /run: transitional receipt must NOT @, final card MUST @requester, disk record MUST stay clean
+    await handleRunCommand(ctx, { kind: 'run', project: 'odoo-product', text: '排查 ALJ010476 下架同步情况' }, 'ou_asker_001', 'oc_biz');
+    expect(sentMessages).toHaveLength(2);
+    // Transitional receipt
+    expect(sentMessages[0].content).toContain('在 odoo-product 上执行');
+    expect(sentMessages[0].content).not.toContain('ou_asker_001');
+    // Final interactive card
+    expect(sentMessages[1].msg_type).toBe('interactive');
+    expect(sentMessages[1].content).toContain('<at id=ou_asker_001></at> 会自动同步下架，无需手工干预。');
+
+    // Disk record & plain renderOutput must have zero <at> HTML tags
+    const saved = listOutputRecords()[0];
+    expect(saved.requesterId).toBe('ou_asker_001');
+    expect(saved.summary).not.toContain('<at');
+    expect(saved.detail).not.toContain('<at');
+    expect(renderOutput(saved)).not.toContain('<at');
+
+    // Intake stage card places @requester on its own line above bold section header
+    const intakeRec = createOutputRecord({
+      repo: repoDir,
+      project: 'odoo-product',
+      stage: 'intake',
+      title: '图库同步需求',
+      summary: '**需求理解**\n新建刊登支持勾选低风险图。',
+      detail: '完整需求卡片',
+      risks: [],
+      actions: ['确认是否包含历史商品？'],
+      evidence: [],
+      requesterId: 'ou_req_owner9',
+    });
+    const intakeCardJson = JSON.stringify(outputCard(intakeRec));
+    expect(intakeCardJson).toContain('<at id=ou_req_owner9></at>\\n**需求理解**');
+
+    // 2. Thread followup by another colleague mentions the colleague who asked the followup
+    sentMessages.length = 0;
+    runText.mockResolvedValueOnce({
+      text: [
+        '```output-result',
+        JSON.stringify({
+          headline: '同批SPU核查结果',
+          summary: '同批其余 3 个 SPU 均已完成下架。',
+          detail: '核查明细。',
+          risks: [],
+          actions: [],
+          evidence: [],
+        }),
+        '```',
+      ].join('\n'),
+      costUsd: 0.03,
+      costStatus: 'reported',
+      turns: 2,
+      isError: false,
+      sessionId: 'sess_at_1',
+      execution: {
+        profile: { cli: 'claude', modelSource: 'orchestrator' },
+        command: 'claude',
+        model: 'sonnet',
+        source: 'default',
+        configRevision: 1,
+      },
+    });
+    await runFollowup(ctx, '同批其他几个呢', { chatId: 'oc_biz', rootId: 'om_msg_2' }, 'om_msg_2', 'ou_colleague_002');
+    expect(sentMessages).toHaveLength(1);
+    expect(sentMessages[0].content).toContain('<at id=ou_colleague_002></at> 同批其余 3 个 SPU 均已完成下架。');
+
+    // 3. Execution failure also mentions the requester (and resultCard normalizes user_id syntax if over 600 chars)
+    sentMessages.length = 0;
+    runText.mockRejectedValueOnce(new Error('Claude 执行失败 (exit 1)'));
+    const okErr = await execAdhoc(ctx, projects[0], '查一下异常单', '查一下异常单', [], 0, {
+      chat: 'oc_biz',
+      requester: 'ou_asker_001',
+    });
+    expect(okErr).toBe(false);
+    expect(sentMessages).toHaveLength(1);
+    expect(sentMessages[0].content).toContain('ou_asker_001');
+    expect(JSON.stringify(resultCard('执行未完成', '<at user_id="ou_asker_001"></at> 报错详情'))).toContain('<at id=ou_asker_001></at> 报错详情');
+  });
+
+  it('prevents 40-turn blind-search crashes: routes main-chat short-window referential/continue followups, rescues error_max_turns in 1 zero-tool turn, and classifies step-limit errors honestly', async () => {
+    // 1. Prompt guardrails block cross-reading pipeline-orchestrator/data and enforce 0-1 turn ask-back when missing subject
+    const guard = composeBusinessDiagnosticGuard('如果想要让这个商品可以刊登，需要在系统中怎么做？');
+    expect(guard).toContain('缺主语 0～1 轮内直接反问');
+    expect(guard).toContain('严禁读取或搜索 pipeline-orchestrator/data');
+
+    // 2. Main-chat short-window referential followup & cross-chat isolation (exact 2026-12-24 ALX060816 scenario)
+    const baseMs = Date.parse('2026-12-24T06:40:20.000Z');
+    const frozenExec = {
+      version: 1 as const,
+      createdAt: new Date(baseMs).toISOString(),
+      entry: 'run' as const,
+      profile: { id: 'legacy-claude', name: 'claude', cli: 'claude' as const, parameters: {}, state: 'legacy' as const },
+      model: 'sonnet',
+      tools: 'Read,Grep,Glob,Bash,Skill,WebFetch',
+      maxTurns: 40,
+      budgetUsd: 3,
+      timeoutMs: 10800000,
+      browser: false,
+      constraintMode: 'native' as const,
+    };
+    saveLastRunFor('oc_biz', {
+      at: new Date(baseMs).toISOString(),
+      project: 'odoo-product',
+      command: '为什么这里没有获取到颜色 ALX060816 CR001',
+      output: '```output-result\n{"summary":"池600255下5个SKU被判待审核","detail":"明细","risks":[],"actions":[],"evidence":[]}\n```',
+      chain: 0,
+      sessionId: 'sess_alx060816',
+      toolTurns: 19,
+      execution: frozenExec,
+    });
+
+    expect(isMainChatReferentialFollowup('如果想要让这个商品可以刊登，需要在系统中怎么做？')).toBe(true);
+    expect(isMainChatReferentialFollowup('那需要在哪里审核放行？')).toBe(true);
+    expect(isMainChatReferentialFollowup('为什么这里没有获取到颜色 ALX060999')).toBe(false);
+    expect(isMainChatReferentialFollowup('新增刊登页面获取图库中心图片的筛选逻辑')).toBe(false);
+    expect(isContinuePreviousRequest('继续刚为完成的回复，完成后告知')).toBe(true);
+    expect(isContinuePreviousRequest('查影响面')).toBe(true);
+
+    // 85s later in same chat oc_biz without quote/thread -> automatically routes to followup!
+    const route85s = routeBusinessMessage({
+      text: '如果想要让这个商品可以刊登，需要在系统中怎么做？',
+      chatId: 'oc_biz',
+      th: null,
+      projects,
+      defaultProject: 'lakeghost',
+      mainChatId: 'oc_main',
+      nowMs: baseMs + 85_000,
+    });
+    expect(route85s).toEqual({
+      kind: 'command',
+      command: { kind: 'followup', text: '如果想要让这个商品可以刊登，需要在系统中怎么做？' },
+      reason: '主线短窗指代续聊（odoo-product）',
+    });
+
+    // 20 minutes later (> 15 min TTL) OR in another chat oc_other -> does NOT auto-followup across chats or stale windows
+    const route20m = routeBusinessMessage({
+      text: '如果想要让这个商品可以刊登，需要在系统中怎么做？',
+      chatId: 'oc_biz',
+      th: null,
+      projects,
+      defaultProject: 'lakeghost',
+      mainChatId: 'oc_main',
+      nowMs: baseMs + 20 * 60_000,
+    });
+    expect(route20m.kind === 'command' && route20m.command.kind).toBe('run');
+
+    const routeOtherChat = routeBusinessMessage({
+      text: '如果想要让这个商品可以刊登，需要在系统中怎么做？',
+      chatId: 'oc_other',
+      th: null,
+      projects,
+      defaultProject: 'lakeghost',
+      mainChatId: 'oc_main',
+      nowMs: baseMs + 30_000,
+    });
+    expect(routeOtherChat.kind === 'command' && routeOtherChat.command.kind).toBe('run');
+
+    // 3. Max-turns (error_max_turns, 41 turns) triggers 1-turn zero-tool summary rescue and delivers real business card
+    const sentOutputs: Array<{ title: string; summary: string }> = [];
+    const notifications: string[] = [];
+    const runText = vi.fn()
+      .mockRejectedValueOnce(
+        new CliExecutionError('Claude 执行达到最大轮数上限（max_turns=40，exit 1）', {
+          is_error: true,
+          subtype: 'error_max_turns',
+          num_turns: 41,
+          total_cost_usd: 1.13,
+          costStatus: 'reported',
+          session_id: 'sess_maxturns_rescued',
+          permission_denials: [],
+        }),
+      )
+      .mockResolvedValueOnce({
+        text: [
+          '```output-result',
+          JSON.stringify({
+            headline: '商品属性审核放行与刊登操作',
+            summary: '**先在属性归一化审核页放行该池，再回刊登页重取销售属性即可发布。**\n- 路径：产品池打开 ALX060816 点击属性审核并同步内部属性',
+            detail: '基于前40轮已查明的 evaluation_run.py 与 internal_attribute_sync.py 逻辑汇总。',
+            risks: [],
+            actions: ['在产品池 600255 执行属性审核放行并同步后重新打开刊登页'],
+            evidence: ['hbo_product_attr_norm/models/internal_attribute_sync.py'],
+            internalHandoff: 'pool_id=600255 reviewed flow verified',
+          }),
+          '```',
+        ].join('\n'),
+        costUsd: 0.04,
+        costStatus: 'reported',
+        turns: 1,
+        isError: false,
+        sessionId: 'sess_maxturns_rescued',
+        execution: frozenExec,
+      });
+    vi.mocked(engineFor).mockReturnValue({ name: 'claude', execution: frozenExec, runText } as unknown as ReturnType<typeof engineFor>);
+
+    const ctx: DaemonContext = {
+      projects,
+      cfg: { defaultProject: 'odoo-product', maxConcurrency: 2 },
+      MAIN_CHAT: 'oc_main',
+      port: {
+        sendOutput: vi.fn(async (draft) => {
+          sentOutputs.push({ title: draft.title, summary: draft.summary });
+          return 'om_rescued_card';
+        }),
+        sendResult: vi.fn(async () => 'om_res'),
+        notify: vi.fn(async (_t, msg) => { notifications.push(msg); }),
+      } as unknown as DaemonContext['port'],
+      log: vi.fn(),
+      active: new Map(),
+      sem: new Semaphore(1),
+      adhoc: [],
+      startedAt: Date.now(),
+      boardOn: false,
+      envFile: path.join(tmpRoot, '.env'),
+      startTicket: vi.fn(async () => ''),
+      execAdhoc: (p, cmd, core, risks, chain, opts) => execAdhoc(ctx, p, cmd, core, risks, chain, opts),
+      runFollowup: (reply, chat, quotedId, requester) => runFollowup(ctx, reply, chat, quotedId, requester),
+      draftRequirementFromChat: vi.fn(async () => null),
+    };
+
+    const okRescued = await execAdhoc(ctx, projects[0], '如果想要让这个商品可以刊登，需要在系统中怎么做？', '如果想要让这个商品可以刊登，需要在系统中怎么做？', [], 0, {
+      chat: 'oc_biz',
+      requester: 'ou_ece4c1',
+    });
+    expect(okRescued).toBe(true);
+    expect(runText).toHaveBeenCalledTimes(2);
+    expect(runText.mock.calls[1][0]).toMatchObject({
+      resumeSessionId: 'sess_maxturns_rescued',
+      noTools: true,
+      tools: '',
+      maxTurns: 2,
+    });
+    expect(sentOutputs).toHaveLength(1);
+    expect(sentOutputs[0].summary).toContain('先在属性归一化审核页放行该池');
+    expect(ctx.adhoc[0].costUsd).toBeCloseTo(1.17, 5);
+    expect(readInterruptedRunFor('oc_biz')).toBeNull();
+
+    // 4. If even rescue fails on error_max_turns -> honest step-limit guidance (never "服务波动"), preserves prior completed last-run, and "继续刚为完成的回复" resumes the exact interrupted session!
+    notifications.length = 0;
+    sentOutputs.length = 0;
+    runText
+      .mockRejectedValueOnce(
+        new CliExecutionError('Claude 执行达到最大轮数上限（max_turns=40，exit 1）', {
+          is_error: true,
+          subtype: 'error_max_turns',
+          num_turns: 41,
+          total_cost_usd: 1.21,
+          costStatus: 'reported',
+          session_id: 'sess_interrupted_41',
+          permission_denials: [],
+        }),
+      )
+      .mockRejectedValueOnce(new Error('rescue timeout'));
+
+    const okUnrescued = await execAdhoc(ctx, projects[0], '深挖全部5个模块属性链路', '深挖全部5个模块属性链路', [], 0, {
+      chat: 'oc_biz',
+      requester: 'ou_ece4c1',
+    });
+    expect(okUnrescued).toBe(false);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]).toContain('已达到单次快查步数上限');
+    expect(notifications[0]).toContain('直接回复「继续」');
+    expect(notifications[0]).not.toContain('服务波动');
+    // Completed last-run from step 3 is NOT overwritten by the failed run
+    expect(readChatLastRun('oc_biz')?.sessionId).toBe('sess_maxturns_rescued');
+    // Interrupted session is saved independently for breakpoint resume
+    expect(readInterruptedRunFor('oc_biz')?.sessionId).toBe('sess_interrupted_41');
+
+    // User says "继续刚为完成的回复，完成后告知" in main chat -> routes to followup (主线断点续跑) and --resumes sess_interrupted_41 directly!
+    const continueRoute = routeBusinessMessage({
+      text: '继续刚为完成的回复，完成后告知',
+      chatId: 'oc_biz',
+      th: null,
+      projects,
+      defaultProject: 'lakeghost',
+      mainChatId: 'oc_main',
+    });
+    expect(continueRoute).toEqual({
+      kind: 'command',
+      command: { kind: 'followup', text: '继续刚为完成的回复，完成后告知' },
+      reason: '主线断点续跑（odoo-product）',
+    });
+
+    runText.mockClear();
+    runText.mockResolvedValueOnce({
+      text: '```output-result\n{"headline":"续查完成结论","summary":"已完成剩余链路核查。","detail":"详情","risks":[],"actions":[],"evidence":[]}\n```',
+      costUsd: 0.08,
+      costStatus: 'reported',
+      turns: 3,
+      isError: false,
+      sessionId: 'sess_interrupted_41',
+      execution: frozenExec,
+    });
+    await runFollowup(ctx, '继续刚为完成的回复，完成后告知', 'oc_biz', undefined, 'ou_ece4c1');
+    expect(runText).toHaveBeenCalledTimes(1);
+    expect(runText.mock.calls[0][0].resumeSessionId).toBe('sess_interrupted_41');
+    expect(sentOutputs).toHaveLength(1);
+    expect(sentOutputs[0].summary).toContain('已完成剩余链路核查');
+    expect(readInterruptedRunFor('oc_biz')).toBeNull();
+
+    // 5. Four live-captured polish details:
+    // (a) Tail-continue phrasing + strict main-chat explicit lookback (filters sub-threads & bare "继续" echoes)
+    expect(isContinuePreviousRequest('群里上面没有完结的回复继续')).toBe(true);
+    expect(isContinuePreviousRequest('上面那条未完成的分析请继续')).toBe(true);
+    expect(needsMainChatExplicitLookback('群里上面没有完结的回复继续', false)).toBe(true);
+    expect(needsMainChatExplicitLookback('看下楼上那个报错', false)).toBe(true);
+    expect(needsMainChatExplicitLookback('新增刊登页面获取图库中心图片的筛选逻辑', false)).toBe(false);
+    expect(needsMainChatExplicitLookback('群里上面没有完结的回复继续', true)).toBe(false);
+
+    const lookbackNow = Date.parse('2026-12-24T07:17:42.000Z');
+    const mainLookbackPicked = filterThreadLookbackItems(
+      [
+        { message_id: 'om_now', msg_type: 'text', create_time: String(lookbackNow), sender: { id: 'ou_u2', sender_type: 'user' }, body: { content: JSON.stringify({ text: '@_user_1 群里上面没有完结的回复继续' }) } },
+        { message_id: 'om_bare_cont', msg_type: 'text', create_time: String(lookbackNow - 80_000), sender: { id: 'ou_u2', sender_type: 'user' }, body: { content: JSON.stringify({ text: '@_user_1 继续' }) } },
+        { message_id: 'om_subthread_msg', msg_type: 'text', thread_id: 'omt_other', create_time: String(lookbackNow - 120_000), sender: { id: 'ou_u3', sender_type: 'user' }, body: { content: JSON.stringify({ text: '子话题里的另一条讨论' }) } },
+        { message_id: 'om_real_q2', msg_type: 'text', create_time: String(lookbackNow - 35 * 60_000), sender: { id: 'ou_u2', sender_type: 'user' }, body: { content: JSON.stringify({ text: '@_user_1 如果想要让这个商品可以刊登，需要在系统中怎么做？' }) } },
+        { message_id: 'om_real_q1', msg_type: 'text', create_time: String(lookbackNow - 39 * 60_000), sender: { id: 'ou_u1', sender_type: 'user' }, body: { content: JSON.stringify({ text: '@_user_1 为什么这里没有获取到颜色 ALX060816 CR001' }) } },
+      ],
+      { currentMessageId: 'om_now', nowMs: lookbackNow, windowMs: MAIN_CHAT_LOOKBACK_WINDOW_MS, mainChatOnly: true, limit: 3 },
+    );
+    expect(mainLookbackPicked.map((i) => i.messageId)).toEqual(['om_real_q1', 'om_real_q2']);
+
+    // (b) Source question messageId & quoted original messageId are bound to session so quoting colleague's original message reuses session!
+    runText.mockClear();
+    runText.mockResolvedValueOnce({
+      text: '```output-result\n{"headline":"颜色缺失原因","summary":"池600255未填内部属性。","detail":"详情","risks":[],"actions":[],"evidence":[]}\n```',
+      costUsd: 0.05,
+      costStatus: 'reported',
+      turns: 6,
+      isError: false,
+      sessionId: 'sess_bound_orig_msg',
+      execution: frozenExec,
+    });
+    await handleRunCommand(
+      ctx,
+      {
+        kind: 'run',
+        project: 'odoo-product',
+        text: '为什么这里没有获取到颜色 ALX060816 CR001',
+        messageId: 'om_colleague_orig_q',
+        quotedMessageId: 'om_colleague_raw_img',
+      },
+      'ou_colleague_a',
+      'oc_biz',
+    );
+    expect(runByCard('om_colleague_orig_q')?.sessionId).toBe('sess_bound_orig_msg');
+    expect(runByCard('om_colleague_raw_img')?.sessionId).toBe('sess_bound_orig_msg');
+
+    const quoteOrigQuestionRoute = routeBusinessMessage({
+      text: '如果想要让这个商品可以刊登，需要在系统中怎么做？\n\n【用户引用的消息】\n为什么这里没有获取到颜色 ALX060816 CR001',
+      chatId: 'oc_biz',
+      quotedMessageId: 'om_colleague_orig_q',
+      th: null,
+      projects,
+      defaultProject: 'lakeghost',
+      mainChatId: 'oc_main',
+    });
+    expect(quoteOrigQuestionRoute).toEqual({
+      kind: 'command',
+      command: {
+        kind: 'followup',
+        text: '如果想要让这个商品可以刊登，需要在系统中怎么做？',
+        quotedMessageId: 'om_colleague_orig_q',
+      },
+      reason: '引用结果卡续聊（odoo-product）',
+    });
+
+    // (c) Context-missing ask-back cards NEVER overwrite valid business last-run pointer
+    expect(isContextMissingAskBack('继续', '本轮会话没有可继续的任务上下文', '**本轮会话没有可继续的任务上下文，需要您补充具体对象。**')).toBe(true);
+    expect(isContextMissingAskBack('为什么没有颜色 ALX060816', '产品池未填销售属性', '请补充颜色属性后重提')).toBe(false);
+
+    runText.mockClear();
+    runText.mockResolvedValueOnce({
+      text: '```output-result\n{"summary":"**本轮会话没有可继续的任务上下文，需要您补充具体对象。**\\n请附上具体商品编码。","detail":"无历史对话上下文","risks":[],"actions":[],"evidence":[]}\n```',
+      costUsd: 0.02,
+      costStatus: 'reported',
+      turns: 1,
+      isError: false,
+      sessionId: 'sess_empty_askback',
+      execution: frozenExec,
+    });
+    await execAdhoc(ctx, projects[0], '继续', '继续', [], 0, { chat: 'oc_biz', requester: 'ou_colleague_b' });
+    // oc_biz last-run pointer MUST remain sess_bound_orig_msg, NOT overwritten by sess_empty_askback!
+    expect(readChatLastRun('oc_biz')?.sessionId).toBe('sess_bound_orig_msg');
   });
 });

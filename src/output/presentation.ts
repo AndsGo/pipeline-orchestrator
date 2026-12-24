@@ -1,16 +1,25 @@
 import type { OutputLevel } from './configuration.js';
-export { renderOutput } from './records.js';
+import { renderOutput, type ReqOption } from './records.js';
+export { renderOutput };
 
-export interface OutputResponse { summary: string; detail: string; risks: string[]; actions: string[]; evidence: string[]; }
+export interface OutputResponse {
+  summary: string;
+  detail: string;
+  risks: string[];
+  actions: string[];
+  evidence: string[];
+  headline?: string;
+  reqOptions?: ReqOption[];
+}
 
 export function composeOutputInstructions(): string {
   return `请在本次调用中同时生成简洁摘要与完整说明，**直接**返回一个 JSON 对象，可用 \`\`\`output-result 代码围栏包裹，不要在代码块前后输出过程说明、前言或「好的」。结构必须为：
-{"summary":"面向业务的简洁结论（100～150 字以内，不能为空）","detail":"完整说明、推理依据与必要技术细节","risks":["仅放会阻断操作或必须人工拍板的关键风险，没有填 []"],"actions":["仅放用户现在就能执行的具体动作或需拍板的决定，没有填 []"],"evidence":["实际引用的库表或代码依据1","检查或测试结果依据2"]}
-五个业务字段必须全部提供；其中 risks、actions、evidence 的值必须是 JSON 字符串数组（[...]），哪怕只有 1 条也必须写成 ["..."]，严禁写成裸字符串（没有填 []）。另可提供可选的 internalHandoff 字符串（请勿写成嵌套对象），仅供会话交接，记录内部工具地址、脚本路径、调用参数，不得放入业务五字段。除此之外不得增加字段。
+{"summary":"首行一句话加粗定论（≤35字）+ 换行 1～2 条短要点（总长 100～150 字以内，不能为空）","detail":"完整说明、推理依据与必要技术细节","risks":["仅放会阻断操作或必须人工拍板的关键风险，没有填 []"],"actions":["仅放用户现在在页面上就能执行的动作或业务拍板项，没有填 []"],"evidence":["实际引用的库表或代码依据1","检查或测试结果依据2"]}
+五个业务字段必须全部提供；其中 risks、actions、evidence 的值必须是 JSON 字符串数组（[...]），哪怕只有 1 条也必须写成 ["..."]，严禁写成裸字符串（没有填 []）。另可提供三个可选字段：① headline 字符串（12～20 字的一眼定性短标题，用于卡片顶栏）；② reqOptions 数组（当存在 2～3 种不同需求方案或独立待立项问题时填 [{"label":"方案A简称（≤16字）","summary":"该方案完整一句话需求描述"}]，供用户点按钮选择）；③ internalHandoff 字符串（请勿写成嵌套对象，仅供会话交接记录内部工具地址、脚本路径、调用参数，不得放入业务五字段）。除此之外不得增加字段。
 摘要写作要求：
-1. 第一句直接给结论，用短句和日常词，禁止「经过排查/我检查了」等铺垫，不以函数名、字段名或工具过程开头；summary、risks、actions 面向非技术业务人员，用业务语言表达，不要夹杂代码函数名、数据库表名、脚本文件名或定时任务标识（如 cron_xxx、xxx.py 等技术定位信息仅放入 detail 或 evidence）。
+1. 第一句直接给结论并加粗（如「**会自动同步，但需等低风险检测完成后才可选用。**」），让人 1 秒看出「行/不行/卡在哪」，禁止「经过排查/我检查了」等铺垫，不以函数名、字段名或工具过程开头；若需补充原因或操作要点，换行用 1～2 条短句说明，禁止写成一整段不换行的密排长文。summary、risks、actions 面向非技术业务人员，用业务语言表达，不要夹杂代码函数名、数据库表名、脚本文件名或定时任务标识。
 2. 数据同步/汇总类：只写总体结果与关键异常（最多 3 点），不复述表格明细；报错/异常排查类：只写原因与处理方式。
-3. risks 与 actions 严格控量（简洁视图默认各最多展示 2 条，单条尽量 ≤ 35 字），不要为了填满而凑免责声明；常规注意事项放到 detail，但所有关键风险和待拍板事项不能仅放在 detail。
+3. risks 与 actions 严格控量（简洁视图默认各最多展示 2 条，单条尽量 ≤ 35 字，条目开头不要自加 "1." 序号），不要为了填满而凑免责声明；所有关键风险和待拍板事项不能仅放在 detail。卡片底部已自带「📝 转产品需求」与「🐞 报系统故障」一键按钮，严禁在 summary 或 actions 里教用户手敲 "/req ..." 或 "/bug ..." 斜杠命令！
 4. detail 保留完整专业细节；依据必须真实，不要把代码核对或本地测试夸大为线上已验证，也不要截取正文充当摘要。`;
 }
 
@@ -96,17 +105,46 @@ function isValidHandoffValue(v: unknown): boolean {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+const OPTIONAL_OUTPUT_FIELDS = new Set(['internalHandoff', 'headline', 'reqOptions']);
+
+function parseReqOptionsField(val: unknown): ReqOption[] | null {
+  if (val === undefined) return [];
+  if (!Array.isArray(val) || val.length > 5) return null;
+  const out: ReqOption[] = [];
+  for (const item of val) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const rawLabel = (item as Record<string, unknown>).label;
+    const rawSummary = (item as Record<string, unknown>).summary ?? (item as Record<string, unknown>).brief ?? (item as Record<string, unknown>).description;
+    if (typeof rawLabel !== 'string' || !rawLabel.trim() || typeof rawSummary !== 'string' || !rawSummary.trim()) return null;
+    out.push({ label: rawLabel.trim().slice(0, 28), summary: rawSummary.trim() });
+  }
+  return out;
+}
+
 export function parseOutputResponse(text: string): OutputResponse | null {
   const trimmed = text.trim();
   const block = extractLastFencedBlock(trimmed);
   const candidate = parseJsonObject(block ? block.raw : trimmed);
   if (!candidate) return null;
-  if (OUTPUT_FIELDS.some(key => !Object.hasOwn(candidate, key)) || Object.keys(candidate).some(key => !(OUTPUT_FIELDS as readonly string[]).includes(key) && key !== 'internalHandoff')
+  const parsedReqOpts = parseReqOptionsField(candidate.reqOptions);
+  if (OUTPUT_FIELDS.some(key => !Object.hasOwn(candidate, key))
+    || Object.keys(candidate).some(key => !(OUTPUT_FIELDS as readonly string[]).includes(key) && !OPTIONAL_OUTPUT_FIELDS.has(key))
     || !isValidHandoffValue(candidate.internalHandoff)
+    || (candidate.headline !== undefined && (typeof candidate.headline !== 'string' || !candidate.headline.trim()))
+    || parsedReqOpts === null
     || typeof candidate.summary !== 'string' || !candidate.summary.trim() || typeof candidate.detail !== 'string'
     || (['risks', 'actions', 'evidence'] as const).some(key => !Array.isArray(candidate[key]) || !(candidate[key] as unknown[]).every(item => typeof item === 'string' && !!item.trim()))) return null;
   const { summary, detail, risks, actions, evidence } = candidate as unknown as OutputResponse;
-  return { summary, detail, risks, actions, evidence };
+  const headline = typeof candidate.headline === 'string' ? candidate.headline.trim() : undefined;
+  return {
+    summary,
+    detail,
+    risks,
+    actions,
+    evidence,
+    ...(headline ? { headline } : {}),
+    ...(parsedReqOpts.length ? { reqOptions: parsedReqOpts } : {}),
+  };
 }
 
 function normalizeListField(val: unknown): string[] {
@@ -176,7 +214,9 @@ export function recoverOutputResponse(text: string): OutputResponse | null {
       ? JSON.stringify(sanitized.detail, null, 2)
       : '';
 
-  const knownSet = new Set<string>([...OUTPUT_FIELDS, 'internalHandoff']);
+  const knownSet = new Set<string>([...OUTPUT_FIELDS, ...OPTIONAL_OUTPUT_FIELDS]);
+  const headline = typeof sanitized.headline === 'string' && sanitized.headline.trim() ? sanitized.headline.trim() : undefined;
+  const reqOptions = parseReqOptionsField(sanitized.reqOptions) ?? [];
   const extraDetailLines: string[] = [];
   for (const [k, v] of Object.entries(sanitized)) {
     if (knownSet.has(k) || v === undefined || v === null || v === '') continue;
@@ -198,7 +238,89 @@ export function recoverOutputResponse(text: string): OutputResponse | null {
     ...(extraDetailLines.length ? [`\n\n补充信息：\n${extraDetailLines.join('\n')}`] : []),
   ].join('');
 
-  return { summary, detail, risks, actions, evidence };
+  return {
+    summary,
+    detail,
+    risks,
+    actions,
+    evidence,
+    ...(headline ? { headline } : {}),
+    ...(reqOptions.length ? { reqOptions } : {}),
+  };
+}
+
+/** 剥离列表项开头模型自加的重复序号（如 `1. `、`① `、`- `），避免卡片渲染出 `• 1. xxx` */
+export function stripLeadingListNumber(item: string): string {
+  return item.trim().replace(/^(?:[-*•]\s*)?(?:(?:\d{1,2}|[①-⑩])[.、)）]\s*)/, '').trim();
+}
+
+/**
+ * 面向业务首屏扫读的摘要排版：若模型仍输出超过 80 字的单段密排文字，
+ * 自动将首句结论加粗并把后续分句拆成清晰要点，做到「1 秒扫出结论」。
+ */
+export function formatScannableBusinessSummary(summary: string): string {
+  const s = summary.trim();
+  if (!s || s.includes('\n') || s.length < 80) return s;
+  const m = /^([^。！？；\n]{6,65}[。！？；])\s*([\s\S]+)$/.exec(s);
+  if (!m) return s;
+  const head = m[1].trim().replace(/^\*\*(.*)\*\*$/, '$1');
+  const restRaw = m[2].trim();
+  if (!restRaw) return `**${head}**`;
+  const sentences = restRaw
+    .split(/(?<=[。！？；])\s*/)
+    .map(p => p.trim())
+    .filter(Boolean);
+  if (sentences.length >= 2 && restRaw.length >= 55) {
+    return `**${head}**\n${sentences.map(line => `- ${line}`).join('\n')}`;
+  }
+  return `**${head}**\n${restRaw}`;
+}
+
+/** 提取一眼能区分不同问题的卡片短标题（替代千篇一律的「执行结果 · 项目名」） */
+export function deriveBusinessCardTitle(projectAlias: string, summary: string, explicitHeadline?: string): string {
+  const raw = (explicitHeadline?.trim() || summary.trim())
+    .replace(/\*\*/g, '')
+    .replace(/^[-*•\s]+/, '')
+    .replace(/^(?:结论|回答|总结|定论|排查结论)\s*[:：]\s*/, '')
+    .split(/\r?\n/)[0]
+    .trim();
+  if (!raw) return `执行结果 · ${projectAlias}`;
+  const firstSentence = raw.split(/[。！？；]/)[0].trim();
+  const shortClause = firstSentence.includes('：') && firstSentence.indexOf('：') >= 6 && firstSentence.indexOf('：') <= 24
+    ? firstSentence.slice(0, firstSentence.indexOf('：')).trim()
+    : firstSentence;
+  const clipped = shortClause.length > 26 ? `${shortClause.slice(0, 25)}…` : shortClause;
+  return clipped ? `${clipped} · ${projectAlias}` : `执行结果 · ${projectAlias}`;
+}
+
+const INLINE_REQ_CMD_RE = /(?:可|建议|请)?(?:在群里|在本话题)?发(?:送)?\s*[「『"“]?\/req[\s:：]+([^」』"”\n]+)[」』"”]?/i;
+
+/**
+ * 净化业务卡片中的待办动作并提取候选需求方案：
+ * 1. 剥离重复序号（杜绝 `• 1. ...`）；
+ * 2. 若模型出于习惯仍在 actions 中写了 `发 /req：xxx`，自动抽成结构化 reqOptions 并改写为友好按钮提示文案。
+ */
+export function normalizeBusinessActionsAndReqOptions(
+  rawActions: string[],
+  existingReqOptions?: ReqOption[],
+): { actions: string[]; reqOptions: ReqOption[] } {
+  const extracted: ReqOption[] = [...(existingReqOptions ?? [])];
+  const actions = rawActions.map((raw, idx) => {
+    const clean = stripLeadingListNumber(raw);
+    const m = INLINE_REQ_CMD_RE.exec(clean);
+    if (!m) return clean;
+    const proposal = m[1].trim().replace(/[。；;]+$/, '');
+    if (proposal && !existingReqOptions?.length) {
+      const shortLabel = proposal.split(/[，,（(：:]/)[0].trim().slice(0, 18) || `方案${idx + 1}`;
+      const label = extracted.some(o => o.label === shortLabel) ? `方案${extracted.length + 1}：${shortLabel.slice(0, 14)}` : shortLabel;
+      extracted.push({ label, summary: proposal });
+    }
+    const prefix = clean.slice(0, m.index).replace(/[，,：:\s]+$/, '').trim();
+    return prefix
+      ? `${prefix}：${proposal}（点下方「📝 转产品需求」按钮即可）`
+      : `提产品需求：${proposal}（点下方「📝 转产品需求」按钮即可）`;
+  }).filter(Boolean);
+  return { actions, reqOptions: extracted.slice(0, 4) };
 }
 
 /** Failed structured responses must not turn internal handoff fields into public prose. */

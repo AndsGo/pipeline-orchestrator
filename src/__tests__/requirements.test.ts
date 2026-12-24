@@ -173,15 +173,20 @@ describe('指令', () => {
     expect(parseSlash('/pool')).toEqual({ kind: 'pool' });
   });
 
-  it('明确要进需求池的说法 vs 盘点查询需求池', () => {
-    for (const t of ['把这个整理成需求', '提个需求', '放进需求池', '记成一条需求', '转入需求池']) {
+  it('明确要进需求池的说法 vs 盘点查询需求池（含冒号黏连斜杠命令）', () => {
+    expect(parseSlash('/req：速卖通刊登页图位处增加「上传到图库」入口')).toEqual({
+      kind: 'req',
+      text: '速卖通刊登页图位处增加「上传到图库」入口',
+    });
+    expect(parseSlash('/bug: 登录后报500')).toEqual({ kind: 'bug', text: '登录后报500' });
+    for (const t of ['把这个整理成需求', '提个需求', '放进需求池', '记成一条需求', '转入需求池', '增加一个需求', '新增一条需求']) {
       expect(asksToCreateReq(t)).toBe(true);
       expect(isReqPoolQuery(t)).toBe(false);
     }
-    for (const t of ['这个需求我觉得不对', '需求原文在哪', '分析下 多维表格看板 需求池中有那些需求', '获取下我们还未完成的需求', '需求池里有哪些需求']) {
+    for (const t of ['这个需求我觉得不对', '需求原文在哪', '分析下 多维表格看板 需求池中有那些需求', '获取下我们还未完成的需求', '获取下工单中的需求还有那些需求没有实现', '需求池里有哪些需求']) {
       expect(asksToCreateReq(t)).toBe(false);
     }
-    for (const t of ['分析下 多维表格看板 需求池中有那些需求', '获取下我们还未完成的需求', '查看需求池', '需求池里有哪些需求']) {
+    for (const t of ['分析下 多维表格看板 需求池中有那些需求', '获取下我们还未完成的需求', '获取下工单中的需求还有那些需求没有实现', '查看需求池', '需求池里有哪些需求']) {
       expect(isReqPoolQuery(t)).toBe(true);
     }
   });
