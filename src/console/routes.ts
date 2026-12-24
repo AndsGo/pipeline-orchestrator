@@ -39,12 +39,13 @@ import { readOutputConfiguration, writeOutputConfiguration, OutputConfigurationE
 import { listOutputRecords, readOutputRecord } from '../output/records.js';
 import { applyBugAction, BugConflictError, BugStoreError, createBug, listBugs, readBug, type BugAction, type BugRecord } from '../bugs.js';
 import { enqueueBugRequest, readBugRequest } from '../daemon/bugMailbox.js';
+import { getPlaygroundRuntime } from './playground.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
-const envFile = path.join(root, '.env');
+let envFile = path.join(root, '.env');
 const webDir = path.join(root, 'web');
-const logsDir = path.join(root, 'logs');
+let logsDir = path.join(root, 'logs');
 let log = (m: string) => console.log(`[console] ${new Date().toISOString()} ${m}`);
 
 // 口令与会话在 createConsoleRoute 里定：会话 cookie = sha256(口令 + 本进程随机盐)，进程一重启旧 cookie 全部失效，口令本身不进浏览器
@@ -416,6 +417,61 @@ async function api(req: http.IncomingMessage, res: Res, url: URL): Promise<void>
 
   if (p === '/api/people' && method === 'GET') return json(res, 200, await peopleHints());
 
+  if (p === '/api/playground/state' && method === 'GET') {
+    return json(res, 200, getPlaygroundRuntime(envFile, log).getState());
+  }
+  if (p === '/api/playground/send' && method === 'POST') {
+    const b = (await readBody(req)) as {
+      text?: unknown;
+      project?: unknown;
+      rootId?: unknown;
+      quotedMessageId?: unknown;
+      wait?: unknown;
+    };
+    if (!b || typeof b.text !== 'string' || !b.text.trim()) return json(res, 400, { error: '请输入要发送的消息内容' });
+    const state = await getPlaygroundRuntime(envFile, log).send({
+      text: b.text,
+      project: typeof b.project === 'string' ? b.project : undefined,
+      rootId: typeof b.rootId === 'string' ? b.rootId : undefined,
+      quotedMessageId: typeof b.quotedMessageId === 'string' ? b.quotedMessageId : undefined,
+      wait: b.wait === true,
+    });
+    return json(res, 200, state);
+  }
+  if (p === '/api/playground/action' && method === 'POST') {
+    const b = (await readBody(req)) as Record<string, unknown>;
+    if (!b || typeof b.kind !== 'string') return json(res, 400, { error: '缺少操作类型' });
+    const rt = getPlaygroundRuntime(envFile, log);
+    if (b.kind === 'select-project' && typeof b.project === 'string') {
+      return json(res, 200, await rt.act({ kind: 'select-project', project: b.project }));
+    }
+    if (b.kind === 'output' && typeof b.key === 'string' && (b.level === 'concise' || b.level === 'professional')) {
+      return json(res, 200, await rt.act({ kind: 'output', key: b.key, level: b.level }));
+    }
+    if (b.kind === 'escalate' && typeof b.key === 'string' && (b.target === 'req' || b.target === 'bug')) {
+      return json(res, 200, await rt.act({ kind: 'escalate', key: b.key, target: b.target }));
+    }
+    if (b.kind === 'choose' && typeof b.pendingKey === 'string' && typeof b.answer === 'string') {
+      return json(res, 200, await rt.act({ kind: 'choose', pendingKey: b.pendingKey, answer: b.answer }));
+    }
+    if (b.kind === 'confirm' && typeof b.pendingKey === 'string' && typeof b.approved === 'boolean') {
+      return json(
+        res,
+        200,
+        await rt.act({
+          kind: 'confirm',
+          pendingKey: b.pendingKey,
+          approved: b.approved,
+          note: typeof b.note === 'string' ? b.note : undefined,
+        }),
+      );
+    }
+    return json(res, 400, { error: '沙箱卡片操作参数不合法' });
+  }
+  if (p === '/api/playground/reset' && method === 'POST') {
+    return json(res, 200, getPlaygroundRuntime(envFile, log).reset());
+  }
+
   if (p === '/api/logs' && method === 'GET') {
     const name = url.searchParams.get('file') ?? 'daemon';
     if (!/^(daemon|web|watchdog|webhook|console)$/.test(name)) return json(res, 400, { error: 'file' });
@@ -429,10 +485,16 @@ async function api(req: http.IncomingMessage, res: Res, url: URL): Promise<void>
  * 控制台路由：兜底路由（web 服务里排在预览、GitLab 之后），未登录一律给登录页。
  * 口令至少 8 位，不够就不挂——没有口令的控制台等于把 .env 交给内网任何人。
  */
-export function createConsoleRoute(consoleToken: string, logger: (m: string) => void): Route {
+export function createConsoleRoute(
+  consoleToken: string,
+  logger: (m: string) => void,
+  opts?: { envFile?: string; logsDir?: string },
+): Route {
   token = consoleToken;
   session = createHash('sha256').update(`${token}:${randomBytes(16).toString('hex')}`).digest('hex');
   log = logger;
+  envFile = opts?.envFile ? path.resolve(opts.envFile) : path.join(root, '.env');
+  logsDir = opts?.logsDir ? path.resolve(opts.logsDir) : path.join(root, 'logs');
   return async (req, res, url) => {
     try {
       if (url.pathname === '/api/login' && req.method === 'POST') {

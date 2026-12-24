@@ -1,0 +1,35 @@
+{
+  "shortcuts": [
+    {
+      "id": "shop-quota-demo",
+      "title": "示例店铺发品额度快照",
+      "match": [
+        "同步店铺额度",
+        "查看店铺剩余额度",
+        "店铺额度汇总"
+      ],
+      "exclude": [
+        "为什么|改代码|规则是什么"
+      ],
+      "command": [
+        "node",
+        "docs/pipeline/shortcuts/quota-snapshot.mjs"
+      ],
+      "useSheet": true,
+      "timeoutSec": 15
+    },
+    {
+      "id": "spu-quick-check",
+      "title": "商品刊登闸门秒查",
+      "match": [
+        "快查商品\\s+AL[A-Z]\\d+"
+      ],
+      "command": [
+        "node",
+        "docs/pipeline/shortcuts/spu-check.mjs"
+      ],
+      "useSheet": false,
+      "timeoutSec": 15
+    }
+  ]
+}

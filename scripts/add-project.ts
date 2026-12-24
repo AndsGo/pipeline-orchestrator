@@ -30,7 +30,7 @@ if (!fs.existsSync(envFile)) {
 const envText = fs.readFileSync(envFile, 'utf-8');
 const projectsJson = readEnvVar(envText, 'PIPELINE_PROJECTS');
 if (!projectsJson) {
-  console.error('未找到 PIPELINE_PROJECTS。旧的单项目配置请先跑 npx tsx scripts/project-migrate.ts 迁移。');
+  console.error('未找到 PIPELINE_PROJECTS。旧的单项目配置请先跑 npx tsx scripts/internal/project-migrate.ts 迁移。');
   process.exit(1);
 }
 let existing: ReturnType<typeof loadProjects>;

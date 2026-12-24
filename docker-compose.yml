@@ -1,0 +1,47 @@
+# 一键常驻编排 daemon + Web 管理控制台 (:8377)
+# 用法：
+#   1. 先在宿主机运行 npm run init（或复制 .env.example 为 .env 填好凭证）；
+#      若挂载宿主机代码仓，将容器内路径（如 /repos/myapp）填进 PIPELINE_PROJECTS；
+#   2. 启动常驻服务：docker compose up -d
+#   3. 查看实时日志：docker compose logs -f daemon
+
+services:
+  daemon:
+    build: .
+    container_name: pipeline-daemon
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - PIPELINE_PLUGIN_DIR=/opt/pipeline-plugin
+      - PIPELINE_DATA_DIR=/app/data
+    volumes:
+      - ./.env:/app/.env
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./backups:/app/backups
+      # 按需挂载宿主机上的目标 Git 代码仓库与 Agent CLI 登录目录（如 ~/.claude 或 ~/.codex）：
+      # - /path/on/host/repos:/repos
+      # - ~/.claude:/root/.claude
+      # - ~/.codex:/root/.codex
+    command: ["node", "--import", "tsx", "src/daemon.ts"]
+
+  web:
+    build: .
+    container_name: pipeline-web
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - PIPELINE_PLUGIN_DIR=/opt/pipeline-plugin
+      - PIPELINE_DATA_DIR=/app/data
+    ports:
+      - "${GITLAB_WEBHOOK_PORT:-8377}:8377"
+    volumes:
+      - ./.env:/app/.env
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./backups:/app/backups
+      # 与 daemon 保持一致的目标仓库挂载，以便 Web 控制台浏览在途工单分支文档：
+      # - /path/on/host/repos:/repos
+    command: ["node", "--import", "tsx", "src/web/main.ts"]

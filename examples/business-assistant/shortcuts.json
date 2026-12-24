@@ -1,0 +1,22 @@
+{
+  "shortcuts": [
+    {
+      "id": "daily-health-summary",
+      "title": "业务队列健康度快照",
+      "match": [
+        "队列健康度快照",
+        "同步今日队列汇总"
+      ],
+      "exclude": [
+        "为什么|改代码|规则是什么"
+      ],
+      "command": [
+        "node",
+        "docs/pipeline/shortcuts/daily-report.mjs"
+      ],
+      "useSheet": true,
+      "schedule": "09:30,17:00",
+      "timeoutSec": 30
+    }
+  ]
+}

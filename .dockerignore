@@ -1,0 +1,12 @@
+node_modules
+.git
+.env
+data
+logs
+backups
+.eval-tmp
+test-results
+tmp_scratch
+e2e
+playwright.config.ts
+*.log

@@ -732,9 +732,383 @@
       pendingId ||= crypto.randomUUID(); const button = form.querySelector('button'); button.disabled = true; try { const result = await post('/api/bugs/' + encodeURIComponent(id) + '/actions', { expectedRevision: b.revision, requestId: pendingId, action }); if (result.queued) sessionStorage.setItem('bug-request:' + id, pendingId); toast(result.queued ? '请求已提交，等待处理' : '已保存'); await bug(id); } catch (err) { toast(err.message, true); } finally { button.disabled = false; } };
   }
 
+  // ---------- 试聊沙箱（免飞书本地体验） ----------
+  let pgTimer;
+  async function playground() {
+    clearInterval(pgTimer);
+    let state = await api('/api/playground/state');
+    let activeRootId = '';
+    let quotedMsg = null; // { id, label }
+
+    main.innerHTML = `
+      <div id="pgRoot" class="pg-shell">
+        <div class="head">
+          <div>
+            <h1>试聊沙箱 <span class="pill info">免飞书本地体验</span></h1>
+            <div class="muted small" style="margin-top:.25rem">直接复用真实确定性路由、0ms 快捷任务导表、只读诊断卡片与一键转需求闭环</div>
+          </div>
+          <div class="row">
+            <label class="row small" style="gap:.4rem;width:auto">当前项目
+              <select id="pgProject" style="width:auto;min-width:12rem"></select>
+            </label>
+            <button id="pgReset">清空对话</button>
+          </div>
+        </div>
+        <div id="pgBanner"></div>
+        <div id="pgPresets" class="pg-presets"></div>
+        <div id="pgFeed" class="pg-feed"></div>
+        <form id="pgForm" class="pg-composer card">
+          <div id="pgCtxBar" class="pg-ctx" hidden></div>
+          <div class="pg-input-row">
+            <textarea id="pgInput" rows="2" placeholder="直接输入业务问题、快捷指令（如：同步店铺额度）或 /help，按 Enter 发送（Shift+Enter 换行）…"></textarea>
+            <button type="submit" id="pgSend" class="primary">发送</button>
+          </div>
+        </form>
+      </div>`;
+
+    const renderCsvTables = (tables) => {
+      if (!tables?.length) return '';
+      return tables.map((t) => {
+        const head = t.rows[0] || [];
+        const body = t.rows.slice(1);
+        return `<details class="pg-csv" open>
+          <summary>📊 导出表格预览：<b>${esc(t.name)}</b>（共 ${Math.max(0, t.totalRows - 1)} 行数据）</summary>
+          <div class="wrap" style="margin-top:.5rem">
+            <table>
+              <thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join('')}</tr></thead>
+              <tbody>${body.map((r) => `<tr>${head.map((_, i) => `<td>${esc(r[i] ?? '')}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${Math.max(1, head.length)}" class="muted">无数据行</td></tr>`}</tbody>
+            </table>
+          </div>
+        </details>`;
+      }).join('');
+    };
+
+    const renderMessage = (m) => {
+      const ts = fmtTs(m.at).slice(11);
+      const threadChip = m.rootId
+        ? `<button type="button" class="pg-chip-link" data-pg-thread="${esc(m.rootId)}" title="切换到该子话题续聊">💬 ${esc(m.threadBadge || `子话题 #${m.rootId.slice(-6)}`)}</button>`
+        : m.isThreadRoot && m.threadBadge
+          ? `<button type="button" class="pg-chip-link" data-pg-thread="${esc(m.id)}">💬 进入 ${esc(m.threadBadge)}</button>`
+          : '';
+      const quoteBlock = m.quotedPreview
+        ? `<div class="pg-quote-ref">❝ 引用：${esc(m.quotedPreview)}</div>`
+        : '';
+
+      if (m.kind === 'user') {
+        return `<div class="pg-row user" data-msg-id="${esc(m.id)}">
+          <div class="pg-bubble user">
+            <div class="pg-meta"><span>本地体验者</span>${m.project ? pill(m.project) : ''}${threadChip}<span>${esc(ts)}</span></div>
+            ${quoteBlock}
+            <div class="pg-user-text">${esc(m.text || '')}</div>
+            <div class="pg-msg-tools">
+              <button type="button" class="pg-tool-btn" data-pg-quote="${esc(m.id)}" data-pg-label="${esc((m.text || '').slice(0, 36))}">❝ 引用追问</button>
+            </div>
+          </div>
+        </div>`;
+      }
+
+      if (m.kind === 'notice') {
+        return `<div class="pg-row bot" data-msg-id="${esc(m.id)}">
+          <div class="pg-notice">
+            <div class="pg-meta">${pill(m.tag || '提示', m.isThreadRoot ? 'info' : '')}${threadChip}<span>${esc(ts)}</span></div>
+            <div class="pg-md">${outputMarkdown(m.text || '')}</div>
+            ${m.isThreadRoot ? `<div class="actions" style="margin-top:.45rem"><button type="button" data-pg-thread="${esc(m.id)}">💬 在此专属话题内继续对话</button></div>` : ''}
+          </div>
+        </div>`;
+      }
+
+      if (m.kind === 'choice') {
+        return `<div class="pg-row bot" data-msg-id="${esc(m.id)}">
+          <div class="pg-feishu-card orange">
+            <div class="pg-card-head"><span>${esc(m.title || '请确认你的意思')}</span><span class="small">${esc(ts)}</span></div>
+            <div class="pg-card-body">
+              ${threadChip ? `<div style="margin-bottom:.4rem">${threadChip}</div>` : ''}
+              <div class="pg-md">${outputMarkdown(m.text || '')}</div>
+              ${m.resolvedAnswer
+                ? `<div class="pg-note">✅ 已选择：<b>${esc(m.resolvedAnswer)}</b></div>`
+                : `<div class="actions" style="margin-top:.75rem">${(m.options || []).map((opt, idx) =>
+                    `<button type="button" class="${idx === 0 ? 'primary' : ''}" data-pg-choose="${esc(m.pendingKey)}" data-pg-answer="${esc(opt)}">${esc(opt)}</button>`
+                  ).join('')}</div>`}
+            </div>
+          </div>
+        </div>`;
+      }
+
+      if (m.kind === 'confirm') {
+        const isGate = m.confirmMode === 'gate';
+        return `<div class="pg-row bot" data-msg-id="${esc(m.id)}">
+          <div class="pg-feishu-card orange">
+            <div class="pg-card-head"><span>${esc(m.title || '请确认操作')}</span><span class="small">${esc(ts)}</span></div>
+            <div class="pg-card-body">
+              ${threadChip ? `<div style="margin-bottom:.4rem">${threadChip}</div>` : ''}
+              <div class="pg-md">${outputMarkdown(m.text || '')}</div>
+              ${m.detail ? `<details style="margin-top:.5rem"><summary class="small muted">查看完整决策材料</summary><div class="pg-md" style="margin-top:.4rem">${outputMarkdown(m.detail)}</div></details>` : ''}
+              ${m.concerns?.length ? `<div class="pg-note">注意点：${esc(m.concerns.join('；'))}</div>` : ''}
+              ${m.resolvedDecision
+                ? `<div class="pg-note">${m.resolvedDecision.approved ? '✅ 已通过' : '✖ 已驳回/取消'}${m.resolvedDecision.note ? `（说明：${esc(m.resolvedDecision.note)}）` : ''}</div>`
+                : `<div class="stack" style="gap:.5rem;margin-top:.75rem">
+                    ${isGate ? `<input type="text" data-pg-note-for="${esc(m.pendingKey)}" placeholder="可选：补充意见或驳回修改说明…">` : ''}
+                    <div class="actions">
+                      <button type="button" class="primary" data-pg-confirm="${esc(m.pendingKey)}" data-pg-ok="true">${isGate ? '通过' : '确认执行'}</button>
+                      <button type="button" class="${isGate ? 'danger' : ''}" data-pg-confirm="${esc(m.pendingKey)}" data-pg-ok="false">${isGate ? '驳回' : '取消'}</button>
+                    </div>
+                  </div>`}
+            </div>
+          </div>
+        </div>`;
+      }
+
+      if (m.kind === 'output' && m.outputView) {
+        const v = m.outputView;
+        const targetThread = m.rootId || m.id;
+        return `<div class="pg-row bot" data-msg-id="${esc(m.id)}">
+          <div class="pg-feishu-card ${esc(v.color || 'turquoise')}">
+            <div class="pg-card-head">
+              <span>${esc(v.title)}</span>
+              <span class="small">${esc(v.level === 'professional' ? '专业详版' : '简洁摘要')} · ${esc(ts)}</span>
+            </div>
+            <div class="pg-card-body">
+              ${threadChip ? `<div style="margin-bottom:.45rem">${threadChip}</div>` : ''}
+              <div class="pg-md">${v.requesterTag ? `<span class="pg-at">${esc(v.requesterTag)}</span> ` : ''}${outputMarkdown(v.markdown)}</div>
+              ${renderCsvTables(m.csvTables)}
+              ${v.sheetNote ? `<div class="pg-note">${esc(v.sheetNote)}</div>` : ''}
+              ${v.escalatedTo ? `<div class="pg-note">已转交：${esc(v.escalatedTo)}</div>` : v.escalatedOptions?.length ? `<div class="pg-note">✅ 已转产品需求：${esc(v.escalatedOptions.join('、'))}</div>` : ''}
+              <div class="actions" style="margin-top:.8rem">
+                ${(v.buttons || []).map((b) =>
+                  `<button type="button" data-pg-card-act='${esc(JSON.stringify(b.action))}'>${esc(b.label)}</button>`
+                ).join('')}
+                <button type="button" class="pg-subtle-btn" data-pg-thread="${esc(targetThread)}" data-pg-thread-title="${esc(v.title.slice(0, 28))}">💬 话题内追问</button>
+                <button type="button" class="pg-subtle-btn" data-pg-quote="${esc(m.id)}" data-pg-label="${esc(v.title.slice(0, 32))}">❝ 引用追问</button>
+              </div>
+            </div>
+          </div>
+        </div>`;
+      }
+
+      return `<div class="pg-row bot" data-msg-id="${esc(m.id)}">
+        <div class="pg-feishu-card ${esc(m.color || 'turquoise')}">
+          <div class="pg-card-head"><span>${esc(m.title || '执行结果')}</span><span class="small">${esc(ts)}</span></div>
+          <div class="pg-card-body">
+            ${threadChip ? `<div style="margin-bottom:.4rem">${threadChip}</div>` : ''}
+            <div class="pg-md">${outputMarkdown(m.text || '')}</div>
+            ${renderCsvTables(m.csvTables)}
+            ${m.footer ? `<div class="pg-note">${esc(m.footer)}</div>` : ''}
+          </div>
+        </div>
+      </div>`;
+    };
+
+    const updateContextBar = () => {
+      const bar = $('#pgCtxBar');
+      if (!bar) return;
+      const parts = [];
+      if (activeRootId) {
+        const rootMsg = state.messages.find((x) => x.id === activeRootId);
+        const label = rootMsg?.threadBadge || rootMsg?.outputView?.title || rootMsg?.title || `#${activeRootId.slice(-6)}`;
+        parts.push(`<span>💬 当前位于子话题：<b>${esc(String(label).slice(0, 40))}</b></span>`);
+      }
+      if (quotedMsg) {
+        parts.push(`<span>❝ 引用消息：<b>${esc(quotedMsg.label)}</b></span>`);
+      }
+      if (!parts.length) {
+        bar.hidden = true;
+        bar.innerHTML = '';
+        return;
+      }
+      bar.hidden = false;
+      bar.innerHTML = `<div class="row between" style="width:100%"><div class="row small">${parts.join('<span class="muted">·</span>')}</div>
+        <button type="button" id="pgClearCtx" class="small" style="padding:.2rem .6rem">切回群主线 ×</button></div>`;
+      $('#pgClearCtx').onclick = () => {
+        activeRootId = '';
+        quotedMsg = null;
+        updateContextBar();
+      };
+    };
+
+    const syncPolling = () => {
+      clearInterval(pgTimer);
+      if (state.busy) {
+        pgTimer = setInterval(async () => {
+          if (!$('#pgRoot')) { clearInterval(pgTimer); return; }
+          try {
+            state = await api('/api/playground/state');
+            drawFeedAndControls(false);
+            if (!state.busy) clearInterval(pgTimer);
+          } catch { /* ignore transient poll err */ }
+        }, 1200);
+      }
+    };
+
+    const drawFeedAndControls = (scrollToBottom = true) => {
+      if (!$('#pgRoot')) return;
+      const sel = $('#pgProject');
+      sel.innerHTML = (state.projects || []).map((p) =>
+        `<option value="${esc(p.alias)}" ${p.alias === state.selectedProject ? 'selected' : ''}>${esc(p.alias)}${p.isDemo ? '（内置演练仓）' : ''}</option>`
+      ).join('');
+
+      $('#pgBanner').innerHTML = state.feishuConfigured
+        ? ''
+        : `<div class="notice small">💡 当前尚未配置飞书自建应用，已自动启用内置演练样板仓 <b>demo-shop</b>。你可以直接点击下方预设词体验 0ms 导表、代码+快照联合诊断与多方案转需求；准备接入真实飞书群时在终端运行 <code>npm run init</code> 即可。</div>`;
+
+      $('#pgPresets').innerHTML = (state.presets || []).map((p) =>
+        `<button type="button" class="pg-preset" data-pg-preset="${esc(p.text)}">${esc(p.label)}${p.badge ? ` <span class="pg-badge">${esc(p.badge)}</span>` : ''}</button>`
+      ).join('');
+
+      const feed = $('#pgFeed');
+      const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
+      if (!state.messages?.length) {
+        feed.innerHTML = `<div class="pg-empty muted">
+          <p style="font-size:1.05rem;color:var(--text);margin-bottom:.4rem">👋 欢迎体验 Pipeline Orchestrator 本地试聊沙箱</p>
+          <p>无需注册飞书开放平台应用、无需公网域名，在这里发送的每一句话都会走真实的编排器路由与卡片引擎：</p>
+          <ul>
+            <li>点上方 <b>「⚡ 示例店铺发品额度快照」</b>：0 模型调用、毫秒级输出双色摘要卡并内联预览导出的 CSV 表格；</li>
+            <li>点 <b>「🔍 排查 ALX060816 缺颜色拦截根因」</b>：真实调用本机 Agent CLI 检索样板仓代码与数据快照，体验 <code>展开依据</code> 与 <code>📝 转产品需求</code>。</li>
+          </ul>
+        </div>`;
+      } else {
+        feed.innerHTML = state.messages.map(renderMessage).join('') +
+          (state.busy ? `<div class="pg-busy"><span class="dot warn"></span>Agent 正在本地工作区只读排查与生成结构化卡片…</div>` : '');
+      }
+      if (scrollToBottom || nearBottom) {
+        feed.scrollTop = feed.scrollHeight;
+      }
+      updateContextBar();
+      syncPolling();
+
+      // 事件委托绑定
+      $('#pgPresets').querySelectorAll('[data-pg-preset]').forEach((btn) => {
+        btn.onclick = () => sendText(btn.dataset.pgPreset);
+      });
+      feed.querySelectorAll('[data-pg-thread]').forEach((btn) => {
+        btn.onclick = () => {
+          activeRootId = btn.dataset.pgThread;
+          quotedMsg = null;
+          updateContextBar();
+          $('#pgInput')?.focus();
+        };
+      });
+      feed.querySelectorAll('[data-pg-quote]').forEach((btn) => {
+        btn.onclick = () => {
+          quotedMsg = { id: btn.dataset.pgQuote, label: btn.dataset.pgLabel || btn.dataset.pgQuote };
+          updateContextBar();
+          $('#pgInput')?.focus();
+        };
+      });
+      feed.querySelectorAll('[data-pg-card-act]').forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            const act = JSON.parse(btn.dataset.pgCardAct);
+            state = await post('/api/playground/action', act);
+            drawFeedAndControls(act.kind === 'escalate');
+          } catch (err) {
+            toast(err.message, true);
+            btn.disabled = false;
+          }
+        };
+      });
+      feed.querySelectorAll('[data-pg-choose]').forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            state = await post('/api/playground/action', {
+              kind: 'choose',
+              pendingKey: btn.dataset.pgChoose,
+              answer: btn.dataset.pgAnswer,
+            });
+            drawFeedAndControls(true);
+          } catch (err) {
+            toast(err.message, true);
+            btn.disabled = false;
+          }
+        };
+      });
+      feed.querySelectorAll('[data-pg-confirm]').forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          const key = btn.dataset.pgConfirm;
+          const noteEl = feed.querySelector(`[data-pg-note-for="${CSS.escape(key)}"]`);
+          try {
+            state = await post('/api/playground/action', {
+              kind: 'confirm',
+              pendingKey: key,
+              approved: btn.dataset.pgOk === 'true',
+              note: noteEl ? noteEl.value : undefined,
+            });
+            drawFeedAndControls(true);
+          } catch (err) {
+            toast(err.message, true);
+            btn.disabled = false;
+          }
+        };
+      });
+    };
+
+    async function sendText(raw) {
+      const textVal = String(raw ?? '').trim();
+      if (!textVal) return;
+      const input = $('#pgInput');
+      const sendBtn = $('#pgSend');
+      if (sendBtn) sendBtn.disabled = true;
+      const payload = {
+        text: textVal,
+        project: $('#pgProject')?.value || state.selectedProject,
+        rootId: activeRootId || undefined,
+        quotedMessageId: quotedMsg?.id || undefined,
+      };
+      if (input && input.value.trim() === textVal) input.value = '';
+      quotedMsg = null;
+      try {
+        state = await post('/api/playground/send', payload);
+        drawFeedAndControls(true);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        if ($('#pgSend')) $('#pgSend').disabled = false;
+        $('#pgInput')?.focus();
+      }
+    }
+
+    $('#pgProject').onchange = async (e) => {
+      try {
+        state = await post('/api/playground/action', { kind: 'select-project', project: e.target.value });
+        activeRootId = '';
+        quotedMsg = null;
+        drawFeedAndControls(false);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    $('#pgReset').onclick = async () => {
+      if (state.messages?.length && !confirm('清空当前本地沙箱对话记录？')) return;
+      try {
+        state = await post('/api/playground/reset');
+        activeRootId = '';
+        quotedMsg = null;
+        drawFeedAndControls(true);
+        toast('沙箱会话已清空');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    $('#pgForm').onsubmit = (e) => {
+      e.preventDefault();
+      sendText($('#pgInput').value);
+    };
+    $('#pgInput').onkeydown = (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        sendText($('#pgInput').value);
+      }
+    };
+
+    window.addEventListener('hashchange', () => clearInterval(pgTimer), { once: true });
+    drawFeedAndControls(true);
+  }
+
   // ---------- 路由 ----------
   const routes = [
-    [/^$/, overview], [/^tickets$/, tickets], [/^tickets\/([^/]+)$/, ticket], [/^bugs$/, bugs], [/^bugs\/([^/]+)$/, bug], [/^reqs$/, reqs], [/^reqs\/([^/]+)$/, req],
+    [/^$/, overview], [/^playground$/, playground], [/^tickets$/, tickets], [/^tickets\/([^/]+)$/, ticket], [/^bugs$/, bugs], [/^bugs\/([^/]+)$/, bug], [/^reqs$/, reqs], [/^reqs\/([^/]+)$/, req],
     [/^docs(?:\/([^/]+)(?:\/([^/]+)(?:\/(.+))?)?)?$/, (a, t, f) => docs(a, t === '-' ? undefined : t, f)],
     [/^output-settings$/, outputSettings], [/^outputs$/, outputs], [/^outputs\/([^/]+)$/, outputDetail],
     [/^logs$/, logs], [/^env$/, env], [/^projects$/, projects], [/^stages$/, stages], [/^agents$/, agents], [/^restart$/, restart],

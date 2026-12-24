@@ -1,174 +1,198 @@
 # pipeline-orchestrator
 
-> **English summary** — A self-hosted orchestrator that turns a Feishu (Lark) group chat into the entry point of a full software-delivery pipeline driven by headless coding agents. A ticket goes through clarify → plan → implement → independent review → CI → acceptance → release → knowledge compounding; humans appear only at explicit decision gates rendered as chat cards. Agents (Codex CLI by default, Claude Code, OpenCode) execute stages under a strict JSON contract; a 198-line pure-function state machine routes between stages; every artifact is committed to git. Runs entirely on an intranet host — all connections are outbound except one webhook port. Chinese-first documentation; the code comments cite the real incidents that shaped each rule.
+[![CI](https://github.com/AndsGo/pipeline-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/AndsGo/pipeline-orchestrator/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/AndsGo/pipeline-orchestrator)](https://github.com/AndsGo/pipeline-orchestrator/releases)
+[![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](package.json)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-飞书群 + Codex / Claude Code / OpenCode 的开发流水线编排器，默认使用 Codex。业务需求从群里进来，经**澄清 → 计划 → 实现 → 独立评审 → CI → 验收 → 上线 → 知识沉淀**走完全程；人只在需要判断的地方出现，以卡片形式做决策。全部组件跑在一台内网执行机上。
+> **English summary** — A self-hosted AI agent & software-delivery orchestrator with **Feishu (Lark)** as its primary collaborative interface. Use it out-of-the-box in **5 minutes** as a zero-intrusion **Business & Codebase Q&A Assistant** (natural-language diagnosis, scannable alert cards, auto-synced Feishu spreadsheets, zero-LLM scheduled shortcuts, `@requester` mentions, and 1-click escalation to product requirements or bug reports), or scale up to an auditable **8-stage autonomous R&D pipeline** (`clarify → plan → implement → independent review → CI → acceptance → release → knowledge compounding`) powered by **Claude Code, Codex CLI, or OpenCode**. Runs entirely on your intranet via outbound WebSocket — **no public IP, domain, or tunnel required**.
 
-它不是"AI 替代开发"。它把开发流程里机器能做好的部分（执行模型）交给智能体，再把人留下来的那几个判断时刻（决策模型）认真设计成可点击、可追溯、不可绕过的卡点。理念与实现细节见两篇配套文章：
+以 **飞书群** 为统一协作入口的自托管 AI Agent 与研发交付编排器（支持 **Claude Code / Codex / OpenCode** 多引擎，全出站长连接，**无需公网 IP、域名或内网穿透**）。
 
+你可以按团队需要**渐进式启用三层能力**——既能 **5 分钟零侵入** 搭起面向非技术业务与运营团队的「查代码 / 查只读库 / 出在线表格」AI 诊断助手，也能随时升级为「需求池 → Bug 跟踪 → 八阶段自主研发工单」的完整工程流水线：
+
+| 能力层级 | 适用人群 | 核心体验 |
+| :--- | :--- | :--- |
+| **L1 · 业务与代码诊断助手**<br/>（5 分钟开箱，零代码仓侵入） | 运营、产品、客服、研发 | 群内直接 `@机器人` 说话或引用报错截图提问 → **一眼扫读青/橙警示卡片**、首句加粗定论、**自动生成/写回飞书在线表格**、`shortcuts.json` **零模型秒回与工作日定时播报**、4 层抗噪上下文回看、结果自动 `@提问人` |
+| **L2 · 需求池与故障协同闭环**<br/>（一键从问答升级，不锁话题） | 产品负责人、测试、技术负责人 | 诊断卡底部内置 **「📝 选择方案转需求 / 🐞 报系统故障」** 按钮 → 多方案单选拍板后自动另开专属话题梳理版本化产品需求卡（`/req`）或独立跟踪故障分诊与上线验证（`/bug`） |
+| **L3 · 八阶段自主研发流水线**<br/>（可审计、强契约工程交付） | 研发团队 | `/new` 驱动 **澄清 → 计划 → 实现 → 独立评审 → CI → 验收 → 上线 → 知识沉淀**；198 行纯函数状态机路由、四态 JSON Schema 契约、Git 工件交接，人只在关键审批卡点做决策 |
+
+理念与架构背景见：
 - 理念：[搭建自己的 Agent Harness 环境](https://kakaclo.gitbook.io/kakclo-open-wiki/da-jian-zi-ji-de-agent-harness-huan-jing)
-- 实现：Harness 落地实现（见 [`docs/architecture.md`](docs/architecture.md)）
+- 实现：[`docs/architecture.md`](docs/architecture.md)
 
 ---
 
-## 它长什么样
+## 交互卡片长什么样
+
+在飞书群里 `@机器人` 询问业务异常或数据问题，机器人只读核查代码与数据后交付单张结构化互动卡片：
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│ 🟧 产品池未填销售属性致颜色取不到 · demo-shop                         │
+├──────────────────────────────────────────────────────────────────────┤
+│ @提问人 颜色取不到，是因为中台产品池没给子 SKU 填销售属性，刊登页只认  │
+│ 内部属性。                                                           │
+│ • 颜色藏在源属性「规格」文字括号内，尚未拆分为独立内部属性            │
+│ • 两条现成路径：产品池补填后重开页面，或在刊登页手动勾选销售属性提交  │
+│                                                                      │
+│ 风险与限制                                                           │
+│ • 直径属性在源数据中同样为空，需按实物一并补齐以免卡必填校验          │
+│                                                                      │
+│ 下一步                                                               │
+│ • 打开产品池给子 SKU 补填内部颜色/直径，保存后刷新刊登页              │
+│                                                                      │
+│ [ 展开依据 ]  [ 📊 打开在线表格 ]  [ 📝 选择方案转需求(2) ] [ 🐞 报系统故障 ] │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+- **简洁 / 专业双档原位切换**：默认展示业务语言短结论，研发点「展开依据」原位查看完整库表行号与代码推理，**不重跑模型**。
+- **抗噪上下文感知**：支持引用同事原报错消息直接复用已查会话、群主线 15 分钟指代追问自动续接、子话题「分析下上面这个问题」4 层漏斗抗噪回看，以及 40 轮上限 1 轮无工具自动收尾抢救。
+
+---
+
+## 两种上手路径：30 秒免飞书本地试聊 vs 10 分钟接入飞书群
+
+### 路径 A：30 秒免飞书本地试聊沙箱（零飞书账号、开箱即玩）
+
+还没注册飞书自建应用？一行命令即可在浏览器里完整体验真实的确定性路由、0ms 快捷导表（含网页内联 CSV 预览）、Agent 代码+数据快照诊断、`展开依据 / 简洁显示` 与多方案点选转需求：
+
+```bash
+git clone https://github.com/AndsGo/pipeline-orchestrator.git
+cd pipeline-orchestrator
+npm install
+npm run playground
+```
+
+终端会自动初始化内置演练样板仓 `demo-shop` 并打印控制台口令，浏览器打开 **http://localhost:8377/#/playground** 即可直接开聊！
+
+---
+
+### 路径 B：10 分钟接入真实飞书群（交互式向导）
+
+#### 前置准备
+1. **Node.js ≥ 20** 与 **Git**；
+2. 本机已安装并登录任一 Agent CLI：**Claude Code**（`claude`）、**Codex CLI**（`codex`）或 **OpenCode**（`opencode`）；
+3. **2 分钟建好飞书机器人**（详见 [`examples/README.md`](examples/README.md)）：
+   - 在 [飞书开放平台](https://open.feishu.cn/app) 新建企业自建应用 → 添加 **机器人** 能力；
+   - 进入 **权限管理 → 批量导入/导出权限**，粘贴 [`examples/feishu-permissions.minimal.json`](examples/feishu-permissions.minimal.json)（或含在线表格与看板的 [`full.json`](examples/feishu-permissions.full.json)）一键开通全部权限；
+   - 进入 **事件与回调**，订阅方式选 **使用长连接接收事件/回调**，添加事件 `im.message.receive_v1` 与回调 `card.action.trigger`，发布应用并把机器人拉入测试群。
+
+### 一键初始化与启动
+
+```bash
+git clone https://github.com/AndsGo/pipeline-orchestrator.git
+cd pipeline-orchestrator
+npm install
+npm run init
+```
+
+`npm run init` 交互式向导会自动帮你完成：
+1. 检测（或自动克隆）配套阶段技能库 [`pipeline-plugin`](https://github.com/AndsGo/pipeline-plugin)；
+2. 探测本机已安装的 `claude / codex / opencode` CLI 并设为默认引擎；
+3. 在线校验飞书 `App ID / App Secret` 并**自动列出机器人所在飞书群供序号点选**（免手查 `oc_xxx`）；
+4. 选择「业务问答助手」或「研发流水线」模式——**手头暂无现成业务仓时，直接回车选 `demo` 即可自动生成内置演练样板仓**；
+5. 自动生成 `.env`、Web 控制台口令与 `PIPELINE.md` 并执行 `npm run doctor` 体检。
+
+体检通过后启动服务：
+
+```bash
+# Linux / macOS
+./scripts/start-daemon.sh
+./scripts/start-web.sh          # 可选：启动 http://localhost:8377 Web 控制台
+
+# Windows PowerShell
+.\scripts\start-daemon.ps1
+.\scripts\start-web.ps1         # 可选：启动 http://localhost:8377 Web 控制台
+```
+
+> **Docker 容器一键常驻（Linux 服务器推荐）**：镜像已内置 `pipeline-plugin`、`claude` 与 `codex` CLI，`restart: unless-stopped` 自动守护进程，无需额外配置看门狗：
+> ```bash
+> docker compose up -d
+> docker compose logs -f daemon
+> ```
+
+### 渐进式三步体验
+
+1. **第 1 步（即刻体验群内 AI 诊断与秒回报表）**：在飞书群里 `@机器人` 发送：
+   - 若使用内置 `demo` 样板仓：`@机器人 同步店铺额度`（体验 0 模型秒回报表）或 `@机器人 为什么商品没有内部颜色属性会被拦截刊登？`
+   - 若接入你自己的仓库：`@机器人 帮我梳理一下这个项目的核心模块与主要入口`
+2. **第 2 步（体验多方案转需求与快捷任务固化）**：
+   - 点击诊断卡片下方的 **「📝 转产品需求」** 或 **「🐞 报系统故障」** 按钮，体验不锁死原问答话题的专属单据流转；
+   - 参考 [`examples/business-assistant/`](examples/business-assistant/) 与 [`docs/shortcuts.md`](docs/shortcuts.md) 将高频查询固化成秒回脚本。
+3. **第 3 步（体验八阶段自主研发工单）**：在群里发送 `@机器人 /new 给项目增加一个健康检查接口`，体验从澄清问答卡、PRD 预览确认、计划审批、子代理实现、独立评审到知识沉淀的完整交付旅程（完整指南见 [`docs/getting-started.md`](docs/getting-started.md)）。
+
+---
+
+## 系统架构全景
 
 ```mermaid
 flowchart LR
-  FS["飞书<br/>群 / 卡片 / 多维表格"]
-  MODEL["模型 API<br/>Anthropic / OpenAI"]
-  JK["Jenkins<br/>（可选）"]
-  GL["GitLab<br/>仓库 · MR"]
-  subgraph HOST["执行机（内网）"]
-    D["编排 daemon<br/>状态机 · 项目路由 · 指令通道"]
-    S["阶段会话<br/>codex / claude / opencode · 每阶段独立"]
-    W["web 服务：webhook + 预览页 + 控制台<br/>:8377"]
+  FS["飞书<br/>群聊 / 互动卡片 / 在线表 / 多维表格"]
+  MODEL["模型与 Agent CLI<br/>Claude / Codex / OpenCode"]
+  JK["Jenkins<br/>（可选 CI）"]
+  GL["GitLab<br/>（可选 MR 评审与合并）"]
+  subgraph HOST["执行机（内网自托管）"]
+    D["编排 daemon<br/>确定性路由 · 状态机 · 快捷任务调度"]
+    S["隔离执行会话<br/>只读快查护栏 / 工单 worktree"]
+    W["Web 服务 (:8377)<br/>管理控制台 + 结果预览 + Webhook"]
   end
-  D -- "出站 wss" --> FS
-  FS -- "事件回传" --> D
+  D -- "出站 wss 长连接" --> FS
+  FS -- "消息与卡片点击回传" --> D
   D -- "spawn" --> S
   S -- "HTTPS" --> MODEL
   D -- "触发 / 轮询" --> JK
   S -- "git / 合并 MR" --> GL
-  GL -. "唯一入站" .-> W
+  GL -. "唯一可选入站" .-> W
 ```
 
-箭头是连接发起方向。除 8377 端口外全部出站，因此**不需要公网 IP、域名或内网穿透**。
+除可选的 GitLab Webhook（`:8377`）外，所有网络连接均为**内网向外主动发起**。
 
-**一张工单的真实旅程**（LS-014，10 次会话，$34，不到 5 小时，人出现 6 次）：
+---
 
-```
-09:57  人  在群里贴一段排查结论 → 建单
-10:07  机  澄清：查过代码后提 3 个业务问题（卡片）
-10:12  人  答 3 题
-10:22  机  澄清定稿 + 生成结果预览页 → PRD 确认卡
-10:28  人  看预览 → 通过
-10:41  机  计划完成 → 计划审批卡
-10:43  人  通过
-11:51  机  实现完成（分 2 批，子代理分层），建 MR
-12:55  机  Codex 独立评审 → PASS，验收标准 14/14
-15:01  机  验收自动项跑完 → 6 个人工验收项（卡片）
-15:07  人  在测试环境实测 → 全部通过
-15:10  机  拉 master 最新代码干跑合并 → 无冲突 → 上线审批卡
-15:11  人  通过        机  3 秒后经 API 合并 MR
-15:18  机  交付文档归档 + 3 条知识 + 4 条术语 → 闭环
-```
+## Web 管理控制台与试聊沙箱（`:8377`）
 
-## 核心设计（一分钟版）
+启动 `start-web`（或直接运行 `npm run playground`）后访问 **http://localhost:8377/**（使用 `.env` 中的 `CONSOLE_TOKEN` 登录）：
+- **免飞书试聊沙箱（`#/playground`）**：无需配置飞书即可在网页内与内置 `demo-shop` 或本地任意业务仓对话，完整体验双色警示卡片、内联 CSV 导出预览、展开依据、多方案转需求及子话题/引用续聊；
+- **运行总览与待办聚合**：实时查看在跑会话、并发水位、待人工拍板的审批卡与待排期需求；
+- **配置热重载与多引擎管理**：可视化编辑项目配置、切换并验证 Claude / Codex / OpenCode 执行配置、设置全局/项目级「简洁 vs 专业」回复展示档位；
+- **全量留痕查阅**：在线检索工单工件、需求池卡片、独立 Bug 状态流转与历史回复双视图记录。
 
-| 设计 | 一句话 | 在哪 |
+---
+
+## 核心工程设计（一分钟版）
+
+| 设计 | 一句话 | 源码位置 |
 |---|---|---|
-| **四态契约** | 每个阶段只能返回 `DONE / DONE_WITH_CONCERNS / NEEDS_CONTEXT / BLOCKED`，评审另有正交的 `verdict`；用 JSON Schema 约束并回程校验 | [`pipeline-plugin/schemas`](https://github.com/AndsGo/pipeline-plugin/tree/main/schemas)、`src/schema.ts` |
-| **纯函数状态机** | 全部路由决策在 198 行无 IO 的 `route()` 里；回环上限（评审打回 ≤2 轮）写在代码里而不是流程图上 | `src/machine.ts` |
-| **工件交接，不续会话** | 阶段间靠提交进 git 的交接文档（机器头 + 六节人类体）传递；独立评审禁止读实现记录 | `docs/pipeline/<工单>/` |
-| **人的六种表达** | 点按钮、打字回答、群里下指令、`/run` 单次执行、聊完即建单、结果预览页 | `src/feishu/`、`src/daemon/handlers/` |
-| **项目流程约定** | 每个仓库一份 `docs/pipeline/PIPELINE.md`：有无测试环境、谁验收、怎么上线、用哪个引擎——改流程不改代码 | `src/profile.ts` |
-| **引擎抽象** | 默认 Codex；Claude / Codex / OpenCode 命名配置按入口选择，工单与续聊冻结原配置 | `src/engine/` |
-| **可测** | 外部效应可注入 + "人"是四方法接口 → 35 个测试文件，含跑完整循环的集成夹具 | `src/__tests__/` |
+| **零模型确定性业务路由** | 自然语言 `0ms` 直达 `/run` 诊断、话题续聊或固化快捷脚本，永不误建单锁死话题 | `src/daemon/businessRoute.ts`、`src/shortcuts.ts` |
+| **四态契约与纯函数状态机** | 阶段返回受 JSON Schema 严格校验；全部工单流转决策收敛在 198 行无 IO 的 `route()` 中 | `src/machine.ts`、`src/schema.ts` |
+| **工件交接，独立评审** | 研发阶段间通过 Git 工件文档传递上下文；独立评审会话物理隔离实现会话记录 | `src/ticketRunner.ts`、`src/run/` |
+| **宽进严出与超轮次抢救** | 结构化输出容错归一化隔离内部交接字段；触达 40 轮工具上限自动发起 1 轮无工具总结抢救 | `src/output/presentation.ts`、`src/daemon/adhoc.ts` |
+| **多引擎冻结契约** | 支持按全局、项目、入口选择 Claude / Codex / OpenCode，工单与续聊周期内严格冻结配置 | `src/engine/` |
+| **高可测性** | 交互端口与引擎全部可注入，`64+` 个测试文件、`777+` 项单测与全流程集成测试保驾护航 | `src/__tests__/` |
 
-## 快速开始
+---
 
-**前置**：Node ≥ 20；默认 `codex` CLI 已登录，选择其他引擎时准备相应 CLI；一个飞书自建应用（机器人 + 长连接事件订阅）；[`pipeline-plugin`](https://github.com/AndsGo/pipeline-plugin) 与本仓库平级 clone（或设 `PIPELINE_PLUGIN_DIR`）。
-
-```bash
-git clone https://github.com/AndsGo/pipeline-orchestrator.git
-git clone https://github.com/AndsGo/pipeline-plugin.git
-cd pipeline-orchestrator
-npm install
-cp .env.example .env          # 至少填 FEISHU_* 三项 + PIPELINE_PROJECTS
-npx tsx scripts/doctor.ts     # 体检：依赖 / 配置 / 连通性一眼看清哪里断了
-```
-
-启动 daemon（自带单实例检查、日志轮转、启动核实）：
-
-```bash
-scripts/start-daemon.sh        # Linux / macOS
-.\scripts\start-daemon.ps1     # Windows
-```
-
-然后在飞书群里 @机器人：
-
-```
-/new 给 /mcp 端点加限流
-```
-
-它会分诊、澄清、弹卡片问你。完整步骤见 [`docs/getting-started.md`](docs/getting-started.md)。
-
-## Web 控制台
-
-故障反馈可在飞书 @ 机器人后使用 `/bug 问题描述`，或在控制台「问题」中登记。Bug 独立跟踪分诊、复现、修复工单、上线和验证；修复工单完成不会自动关闭问题。流程与操作边界见 [Bug 处理流程](docs/bug-workflow.md)。
-
-也可以通过浏览器管理流水线。控制台提供运行总览、工单与需求查看、文档与日志查看、环境与项目配置、Agent 执行配置及用途验证，以及暂停／继续工单、重启服务等操作。
-
-在 `.env` 中设置 `CONSOLE_TOKEN`（自行生成至少 8 位的独立口令），然后启动 Web 服务：
-
-```bash
-scripts/start-web.sh          # Linux / macOS
-.\scripts\start-web.ps1       # Windows
-```
-
-本机打开 **http://localhost:8377/**，输入 `CONSOLE_TOKEN` 登录；同一内网的其他电脑可使用执行机的 IP 地址访问。端口由 `GITLAB_WEBHOOK_PORT` 配置，默认 `8377`，与 GitLab MR 评审和结果预览共用；未配置有效口令时不启用控制台。
-
-控制台口令具有管理员权限，请仅向可信的内网管理员提供。页面会标明哪些配置修改需要重启；工单执行和飞书交互仍由 daemon 负责，需要同时运行。部署与看门狗配置见 [Web 服务运维说明](docs/operations.md#web-服务gitlab-评审--结果预览--控制台)，引擎选择与验证见 [Agent 执行配置](docs/agent-execution.md)。
-
-在 **配置 → 回复展示** 中，可为普通问答、需求收集、确认卡和交付总结选择「简洁」或「专业」。全局默认简洁，项目可分别覆盖默认值和各环节；页面会显示最终生效值与来源，恢复继承即可取消项目覆盖。保存后对新一轮回复生效，正在执行的本轮和已发出的卡片保持原设置。
-
-简洁模式先给业务结论，仍保留风险、限制和待办；专业模式补充完整说明与依据。回复记录可查看两种视图，切换只读取已保存内容，不重新调用模型，也不代表批准确认卡。没有结构化摘要的旧输出会明确标注并保留原文。配置与回复记录分别保存于本地 `data/output-config.json` 和 `data/outputs/`，随运行数据一起备份。
-
-在本次提问中明确说「简单说／给业务看」或「给开发看／展开依据」，可临时覆盖展示档位，不改项目设置。优先级为本次要求、项目环节、项目默认、全局默认。确认卡的依据通过独立材料卡查看，不影响原卡中已填写的备注；配置 `PREVIEW_BASE_URL` 时还会提供需登录控制台的详情链接。
-
-## 文档
+## 文档导航
 
 | 想做什么 | 看哪里 |
 |---|---|
-| 从零跑通第一张工单 | [docs/getting-started.md](docs/getting-started.md) |
-| 我是团队成员，怎么用 | [ONBOARDING.md](ONBOARDING.md) |
-| 全部群内指令与脚本 | [docs/commands.md](docs/commands.md) |
-| 环境变量与 `PIPELINE.md` 全部开关 | [docs/configuration.md](docs/configuration.md) |
-| 架构、契约、状态机、交接、引擎 | [docs/architecture.md](docs/architecture.md) |
-| 部署、看门狗、升级、日志、备份 | [docs/operations.md](docs/operations.md) |
-| 出问题了 | [docs/troubleshooting.md](docs/troubleshooting.md) |
-| 参与开发 | [CONTRIBUTING.md](CONTRIBUTING.md) |
-| 安全与凭据 | [SECURITY.md](SECURITY.md) |
-| 版本历史 | [CHANGELOG.md](CHANGELOG.md) |
-
-## 仓库结构
-
-```
-src/
-├── daemon.ts            常驻进程：飞书长连接、消息循环、装配
-├── daemon/              指令处理器（一命令一文件，注册表按类型穷举）、单次执行、开机巡检、生命周期
-├── ticketRunner.ts      单工单主循环（回退 → 挂起 → 卡点 → 上线 → 跑阶段 → 路由落账）
-├── run/                 主循环的各环节：卡点、上线、动作分发、开工准备、挂起处置、快车道、沉淀
-├── machine.ts           状态机（纯函数）
-├── engine/              执行引擎：Engine 接口、claude 原生、codex 桥接
-├── feishu/              飞书端口：卡片、回调归位、引用展开、话题、在线表
-├── bitable/             多维表格看板投影、知识库、术语表
-├── gitlab/              MR 评论评审服务、结果预览页、合并接口
-├── profile.ts           PIPELINE.md 项目流程约定
-├── runner.ts            起 headless 会话（参数、白名单、schema、预算）
-├── schema.ts            契约：给模型的扁平版 / 回程校验的完整版
-├── events.ts            append-only 事件流（看板、/status、断点恢复的事实源）
-├── followup.ts          /run 续聊：结果卡 ↔ 会话映射、按群指针
-├── jenkins.ts           CI 阶段（编排器原生，不花 LLM）
-└── __tests__/           35 个测试文件，含 runTicket 集成夹具
-scripts/                 运维与一次性工具（体检、接入项目、看板建表、评估集、看门狗）
-config/pipeline-settings.json   headless 会话的 --settings：禁用会抢流控的元框架层
-docs/                    文档与设计稿
-```
-
-## 状态与边界
-
-- **生产在用**：三个项目、15+ 张真实工单闭环、约 $550 模型成本（2026-08 至 09）。
-- **控制台**：可选的内网网页（挂在 web 服务上，:8377），配置热更新、重启、任务 / 需求 / 文档 / 日志一屏看；与 daemon 之间只有文件，不碰飞书。
-- **三平台**：daemon 本体与测试跨平台；启动、看门狗、web 服务、工单脚本各有 PowerShell 与 bash 两版（`scripts/*.ps1` / `scripts/*.sh`）。生产执行机是 Windows，bash 版在 Ubuntu 上按功能逐项验证过，尚未长期跑生产。
-- **单实例**：飞书长连接一个应用只能一条，daemon 必须单实例；多工单并行靠单进程内的异步任务 + git worktree 隔离。
-- **交互层绑定飞书**：`InteractionPort` 是四方法接口，换聊天平台需要新写一个实现（已有 CLI 与自动放行两个非飞书实现可参考）。
-- **状态是本地文件**：`data/` 下 JSON + jsonl，无数据库，不做多机高可用。
+| **30 秒免飞书体验 / 10 分钟接入飞书群** | `npm run playground` · [docs/getting-started.md](docs/getting-started.md)、[examples/README.md](examples/README.md) |
+| **固化 0 模型秒回报表与定时播报** | [docs/shortcuts.md](docs/shortcuts.md)、[examples/demo-shop/](examples/demo-shop/)、[examples/business-assistant/](examples/business-assistant/) |
+| **扩展钉钉 / 企业微信 / Slack 等多 IM 适配器** | [docs/im-port-adapters.md](docs/im-port-adapters.md) |
+| 团队成员日常使用指南 | [ONBOARDING.md](ONBOARDING.md) |
+| 全部飞书群指令与运维脚本参考 | [docs/commands.md](docs/commands.md)、[scripts/README.md](scripts/README.md) |
+| 环境变量与 `PIPELINE.md` 配置大全 | [docs/configuration.md](docs/configuration.md) |
+| 多引擎（Claude / Codex / OpenCode）执行配置 | [docs/agent-execution.md](docs/agent-execution.md) |
+| 独立 Bug 故障反馈与验证闭环 | [docs/bug-workflow.md](docs/bug-workflow.md) |
+| 架构、契约、状态机与交接设计 | [docs/architecture.md](docs/architecture.md) |
+| 部署、看门狗常驻、升级与备份 | [docs/operations.md](docs/operations.md) |
+| 常见问题排查 | [docs/troubleshooting.md](docs/troubleshooting.md) |
+| 参与贡献 / 安全策略 / 版本历史 | [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) |
 
 ## 相关仓库
 
-- [**pipeline-plugin**](https://github.com/AndsGo/pipeline-plugin) — 阶段 skill 与契约 schema。本仓库负责"下一步跑什么"，它负责"每一步怎么干"。两者通过 `schemas/stage-result.schema.json` 与 `skills/_shared/handoff-spec.md` 耦合，独立版本。
+- [**pipeline-plugin**](https://github.com/AndsGo/pipeline-plugin) — 配套阶段 Skill 与 JSON Schema 契约仓库（`npm run init` 可自动拉取至平级目录）。
 
 ## 许可
 

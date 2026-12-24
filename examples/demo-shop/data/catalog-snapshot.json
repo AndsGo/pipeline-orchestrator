@@ -1,0 +1,69 @@
+{
+  "products": [
+    {
+      "spu": "ALX060816",
+      "poolId": 600255,
+      "title": "无线降噪蓝牙耳机",
+      "riskLevel": "low",
+      "internalColor": null,
+      "internalSize": null,
+      "rawAttributes": {
+        "规格": "旗舰版（星空黑） / 旗舰版（冰川白） / 旗舰版（薄荷绿）"
+      },
+      "normalizationState": "pending_manual_review",
+      "shopCode": "AE-102"
+    },
+    {
+      "spu": "ALJ010476",
+      "poolId": 600312,
+      "title": "户外便携运动水壶",
+      "riskLevel": "high",
+      "riskReason": "命中外观专利与品牌词拦截规则 TRADEMARK_GATE_09",
+      "internalColor": "磨砂黑",
+      "internalSize": "750ml",
+      "rawAttributes": {
+        "颜色": "磨砂黑",
+        "容量": "750ml"
+      },
+      "normalizationState": "synced",
+      "shopCode": "AE-101"
+    },
+    {
+      "spu": "ALX060900",
+      "poolId": 600401,
+      "title": "桌面磁吸手机支架",
+      "riskLevel": "low",
+      "internalColor": "深空灰",
+      "internalSize": "标准款",
+      "rawAttributes": {
+        "颜色": "深空灰",
+        "尺寸": "标准款"
+      },
+      "normalizationState": "synced",
+      "shopCode": "AE-103"
+    }
+  ],
+  "shops": [
+    {
+      "shopCode": "AE-101",
+      "level": "金牌店铺",
+      "totalQuota": 500,
+      "usedQuota": 488,
+      "updatedAt": "2026-12-24T09:30:00+08:00"
+    },
+    {
+      "shopCode": "AE-102",
+      "level": "银牌店铺",
+      "totalQuota": 300,
+      "usedQuota": 108,
+      "updatedAt": "2026-12-24T09:30:00+08:00"
+    },
+    {
+      "shopCode": "AE-103",
+      "level": "标准店铺",
+      "totalQuota": 100,
+      "usedQuota": 100,
+      "updatedAt": "2026-12-24T09:30:00+08:00"
+    }
+  ]
+}

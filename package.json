@@ -18,6 +18,12 @@
     "node": ">=20"
   },
   "scripts": {
+    "init": "tsx scripts/init.ts",
+    "playground": "tsx scripts/playground.ts",
+    "doctor": "tsx scripts/doctor.ts --no-infer",
+    "add-project": "tsx scripts/add-project.ts",
+    "list-chats": "node scripts/list-chats.mjs",
+    "system-map": "tsx scripts/system-map.ts",
     "orchestrate": "tsx src/cli.ts",
     "daemon": "tsx src/daemon.ts",
     "web": "tsx src/web/main.ts",

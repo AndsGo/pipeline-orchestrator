@@ -1,0 +1,24 @@
+{
+  "scopes": {
+    "tenant": [
+      "im:chat:readonly",
+      "im:chat.members:read",
+      "im:message",
+      "im:message:send_as_bot",
+      "im:message.group_at_msg",
+      "im:message.group_at_msg:readonly",
+      "im:message.group_msg",
+      "im:message.p2p_msg:readonly",
+      "im:message.pins:read",
+      "im:message.reactions:write_only",
+      "im:resource",
+      "drive:drive",
+      "sheets:spreadsheet",
+      "bitable:app",
+      "base:app:create",
+      "docx:document",
+      "wiki:wiki"
+    ],
+    "user": []
+  }
+}

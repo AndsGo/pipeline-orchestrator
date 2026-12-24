@@ -19,7 +19,7 @@ import { readEvents } from '../events.js';
 import { verifiedOpenCodeResult } from '../engine/opencode.js';
 import * as engines from '../engine/index.js';
 import { classifyCommand } from '../commands.js';
-import { acceptanceTrace } from '../../scripts/acceptance-trace.js';
+import { acceptanceTrace } from '../../scripts/internal/acceptance-trace.js';
 
 let root: string;
 const environment = { ...process.env };

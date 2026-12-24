@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  verify:
+    name: Typecheck & Tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - name: Checkout pipeline-orchestrator
+        uses: actions/checkout@v4
+        with:
+          path: pipeline-orchestrator
+
+      - name: Checkout companion pipeline-plugin
+        uses: actions/checkout@v4
+        with:
+          repository: AndsGo/pipeline-plugin
+          path: pipeline-plugin
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: pipeline-orchestrator/package-lock.json
+
+      - name: Configure Git identity for worktree & integration tests
+        run: |
+          git config --global user.name "CI Runner"
+          git config --global user.email "ci@pipeline-orchestrator.local"
+
+      - name: Install dependencies
+        working-directory: pipeline-orchestrator
+        run: npm ci
+
+      - name: TypeScript typecheck
+        working-directory: pipeline-orchestrator
+        run: npm run typecheck
+
+      - name: Unit & integration tests
+        working-directory: pipeline-orchestrator
+        run: npm test
