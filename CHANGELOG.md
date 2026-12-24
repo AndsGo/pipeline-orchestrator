@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-24
+
+面向外部开发者与开源社区的「30 秒免飞书试聊沙箱、10 分钟交互式接入向导、样板演练仓、容器化常驻与多 IM 端口适配」全链路开箱体验升级（P0 → P2）：
+
+### 新增
+- **免飞书本地试聊沙箱与一键启动命令**（`npm run playground`，`src/console/playground.ts`、`scripts/playground.ts`、`web/`）：
+  - 无需注册飞书开放平台应用、无需配置 `.env` 飞书凭证，一行命令即可自动准备控制台口令、探测本机已安装的 `claude / codex / opencode` CLI、初始化内置演练仓并在浏览器打开 `http://localhost:8377/#/playground`；
+  - 完整实现无飞书依赖的 `DaemonPort`，直接复用真实确定性业务路由、`0ms` 快捷任务脚本、青/橙双色警示卡片、`@本地体验者` 标签、不重跑模型的「展开依据／简洁显示」原位切换、「📝 选择方案转需求（N）」多方案单选拍板、子话题／引用续聊及网页内联 CSV 导出表格预览。
+- **交互式初始化向导与飞书权限一键导入清单**（`npm run init`，`src/initWizard.ts`、`scripts/init.ts`、`examples/feishu-permissions.*.json`）：
+  - 自动检测（或拉取）平级 `pipeline-plugin`，自动识别本机可用 Agent CLI 并写入默认执行配置；
+  - 在线核验飞书凭证并自动列出机器人所在群聊供序号点选（免手查 `oc_xxx`），支持一键选择「业务问答助手」或「全流程研发流水线」模式生成 `.env` 与 `PIPELINE.md` 并自动执行 `doctor` 体检；
+  - 提供飞书开放平台可批量粘贴导入的 `minimal.json`（最小问答与卡片权限）与 `full.json`（含在线表格、多维表格看板与云文档归档权限）。
+- **内置可审查演练样板仓与业务快捷模板**（`examples/demo-shop/`、`examples/business-assistant/`）：提供带模拟刊登闸门代码、商品/店铺额度快照及 `direct`／`interpret` 双模式快捷脚本的开箱演练项目，手头暂无业务仓也可在 30 秒内跑通导表与代码诊断全闭环。
+- **Docker 容器化部署与 GitHub Actions CI**（`Dockerfile`、`docker-compose.yml`、`.github/workflows/ci.yml`）：提供内置多引擎 CLI 与 `pipeline-plugin` 的一键 `docker compose up -d` 常驻编排配置，以及 Node 20 / 22 矩阵自动化类型检查与全量单测流水线。
+- **多 IM 平台 Port 适配扩展指南**（`docs/im-port-adapters.md`）：系统梳理 `InteractionPort` 与 `DaemonPort` 双层解耦契约、4 套仓库内参考实现，以及钉钉（Stream 模式）、Slack（Socket Mode）、企业微信三大平台的免公网出站长连接适配蓝图。
+
+### 变更与整理
+- **文档体系与示例配置脱敏重构**（`README.md`、`docs/getting-started.md`、`.env.example`）：围绕「L1 业务问答助手 → L2 需求池与故障闭环 → L3 八阶段自主研发流水线」渐进式路径重写首页与快速上手指南；彻底清理 `.env.example` 中的内部占位域名与假项目路径（可选扩展默认注释，防止首次体检误报）。
+- **运维脚本分层归档**（`scripts/README.md`、`scripts/internal/`）：将 36 个内部多引擎契约验收探针与早期一次性迁移脚本归档至 `scripts/internal/`，顶层 `scripts/` 与 `package.json` 仅暴露清晰的日常初始化、体检与启停入口。
+
 ## [0.9.0] — 2026-12-24
 
 面向非技术业务人员的「一眼扫读卡片、多方案转需求闭环、自动 `@提问人`、抗噪上下文感知与超轮次自动抢救」体验与稳定性升级：
