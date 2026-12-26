@@ -38,7 +38,8 @@ function fieldView(spec: EnvKeySpec, value: string | undefined): EnvFieldView {
 }
 
 export function readEnvView(envFile: string): EnvView {
-  const text = fs.readFileSync(envFile, 'utf-8');
+  const exists = fs.existsSync(envFile);
+  const text = exists ? fs.readFileSync(envFile, 'utf-8') : '';
   const parsed = parseEnvText(text);
   const known = new Set<string>();
   const groups = ENV_GROUPS.map((g) => ({
@@ -52,7 +53,7 @@ export function readEnvView(envFile: string): EnvView {
     .filter((k) => !known.has(k))
     .map((k) => fieldView(envKeySpec(k), parsed[k]));
   if (extra.length) groups.push({ name: '其他（目录外，按凭据遮蔽）', keys: extra });
-  return { mtime: fs.statSync(envFile).mtimeMs, groups };
+  return { mtime: exists ? fs.statSync(envFile).mtimeMs : 0, groups };
 }
 
 /** .env 整份备份进 backups/（已 gitignore），与 /bind、/addproject 同一去处；绝不在仓库根留 .env.bak */
@@ -73,9 +74,11 @@ export function writeEnvChanges(envFile: string, expectedMtime: number, changes:
   const keys = Object.keys(changes).filter((k) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k));
   if (!keys.length) return { ok: false, error: '没有要改的键' };
   for (const k of keys) if (/[\r\n]/.test(changes[k])) return { ok: false, error: `${k} 的值不能含换行` };
-  if (Math.abs(fs.statSync(envFile).mtimeMs - expectedMtime) > 1) return { ok: false, error: '.env 在你加载之后被别处改过（/bind、/addproject 或另一个页面），请刷新后重试' };
-  backupEnv(envFile);
-  let text = fs.readFileSync(envFile, 'utf-8');
+  const exists = fs.existsSync(envFile);
+  const currentMtime = exists ? fs.statSync(envFile).mtimeMs : 0;
+  if (Math.abs(currentMtime - expectedMtime) > 1) return { ok: false, error: '.env 在你加载之后被别处改过（/bind、/addproject 或另一个页面），请刷新后重试' };
+  if (exists) backupEnv(envFile);
+  let text = exists ? fs.readFileSync(envFile, 'utf-8') : '';
   for (const k of keys) text = upsertEnvVar(text, k, changes[k]);
   fs.writeFileSync(envFile, text, 'utf-8');
   return { ok: true, needsRestart: keys.filter((k) => envKeySpec(k).restart).map((k) => `${k}（${envKeySpec(k).restart}）`) };
@@ -87,6 +90,7 @@ export type ProjectFields = Omit<Project, 'alias'>;
 
 /** 页面读的是 .env 文件里的项目表，不是控制台自己进程的环境（那是启动时的旧值） */
 export function readProjectsView(envFile: string): { mtime: number; projects: Project[] } {
+  if (!fs.existsSync(envFile)) return { mtime: 0, projects: [] };
   const text = fs.readFileSync(envFile, 'utf-8');
   return { mtime: fs.statSync(envFile).mtimeMs, projects: loadProjects({ PIPELINE_PROJECTS: readEnvVar(text, 'PIPELINE_PROJECTS') ?? undefined }) };
 }

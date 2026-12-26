@@ -203,7 +203,7 @@ describe('指令', () => {
 
 // ── 流程 ─────────────────────────────────────────────
 
-const PROJECTS: Project[] = [{ alias: 'lake', repo: 'D:/x/lake', prefix: 'LS', chatId: 'oc_lake', owner: 'ou_owner' }];
+const PROJECTS: Project[] = [{ alias: 'lake', repo: path.resolve(os.tmpdir(), 'x-lake'), prefix: 'LS', chatId: 'oc_lake', owner: 'ou_owner' }];
 
 interface Fake {
   ctx: DaemonContext;

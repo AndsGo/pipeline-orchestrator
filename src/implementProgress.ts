@@ -1,4 +1,4 @@
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ticketDir } from './config.js';
@@ -50,7 +50,11 @@ export interface ImplementProgress {
 export function ticketArtifactDirs(repo: string, ticket: string): string[] {
   const dirs = [ticketDir(repo, ticket)];
   try {
-    const out = execSync('git worktree list --porcelain', { cwd: repo, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: repo,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
     for (const block of out.split(/\n\s*\n/)) {
       const wt = /^worktree (.+)$/m.exec(block)?.[1]?.trim();
       const branch = /^branch (.+)$/m.exec(block)?.[1]?.trim() ?? '';
@@ -72,9 +76,9 @@ export function ticketArtifactDirs(repo: string, ticket: string): string[] {
  * 优先本地分支：远端的会随 MR 合并被删除（实测 LS-012 的远端分支合并后即消失）。
  */
 export function detectTicketBranch(repo: string, ticket: string): string | undefined {
-  const list = (args: string): string[] => {
+  const list = (args: string[]): string[] => {
     try {
-      return execSync(`git branch ${args} --format=%(refname:short)`, {
+      return execFileSync('git', ['branch', ...args, '--format=%(refname:short)'], {
         cwd: repo,
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'ignore'],
@@ -86,15 +90,15 @@ export function detectTicketBranch(repo: string, ticket: string): string | undef
       return [];
     }
   };
-  const local = list(`--list *${ticket}*`);
+  const local = list(['--list', `*${ticket}*`]);
   if (local.length) return local[0];
   // 远端候选去掉 origin/ 前缀：看板要显示的是分支名，不是 remote-tracking 引用名
-  const remote = list(`-r --list *${ticket}*`).map((b) => b.replace(/^[^/]+\//, ''));
+  const remote = list(['-r', '--list', `*${ticket}*`]).map((b) => b.replace(/^[^/]+\//, ''));
   if (remote.length) return remote[0];
   // 分支已随 MR 合并被删除时的恢复路径：合并提交的标题里留着原分支名。
   // 正常流程用不到（implement 刚跑完时分支还在），它是为了让几个月后回看旧工单仍有答案。
   try {
-    const subjects = execSync(`git log --merges --grep=${ticket} --format=%s -n 20`, {
+    const subjects = execFileSync('git', ['log', '--merges', `--grep=${ticket}`, '--format=%s', '-n', '20'], {
       cwd: repo,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],

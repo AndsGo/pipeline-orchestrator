@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { interruptedStage, lostPendingCards, type PipelineEvent } from '../events.js';
 import { formatComment, parseNoteEvent, previewContentType, previewLocalPath, resolveRepo, shouldTrigger, type MrReviewResult } from '../gitlab/core.js';
@@ -64,12 +65,13 @@ describe('重启后失效的待答卡片（OP-001 事故回归：clarify 提了 
 });
 
 describe('结果预览静态路由（内网只读服务，路径穿越是第一杀手）', () => {
-  const repoOf = (t: string): string | null => (t === 'OP-002' ? 'D:/work/odoo-product' : null);
+  const fakeOdooRepo = path.resolve('/work/odoo-product');
+  const repoOf = (t: string): string | null => (t === 'OP-002' ? fakeOdooRepo : null);
 
   it('工单根路径回落 index.html；子资源按相对路径解析', () => {
-    expect(previewLocalPath('/preview/OP-002/', repoOf)).toBe('D:\\work\\odoo-product\\docs\\pipeline\\OP-002\\prototype\\index.html');
+    expect(previewLocalPath('/preview/OP-002/', repoOf)).toBe(path.join(fakeOdooRepo, 'docs', 'pipeline', 'OP-002', 'prototype', 'index.html'));
     expect(previewLocalPath('/preview/OP-002', repoOf)).toContain('index.html');
-    expect(previewLocalPath('/preview/OP-002/img/a.png', repoOf)).toContain('prototype\\img\\a.png');
+    expect(previewLocalPath('/preview/OP-002/img/a.png', repoOf)).toContain(path.join('prototype', 'img', 'a.png'));
   });
 
   it('路径穿越、非法工单号、未知工单一律 null', () => {

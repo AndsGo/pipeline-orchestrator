@@ -118,6 +118,14 @@ describe('环境配置视图与写回', () => {
     const { mtime } = readEnvView(envFile);
     expect(writeEnvChanges(envFile, mtime, { GITLAB_URL: 'a\nB=1' })).toMatchObject({ ok: false });
   });
+
+  it('全新克隆尚无 .env 文件时，读取返回 mtime=0 与空项目表且首次保存可正常创建', () => {
+    const missingEnv = path.join(tmp, 'missing.env');
+    expect(readEnvView(missingEnv).mtime).toBe(0);
+    expect(readProjectsView(missingEnv)).toEqual({ mtime: 0, projects: [] });
+    expect(writeEnvChanges(missingEnv, 0, { GITLAB_URL: 'http://created' })).toEqual({ ok: true, needsRestart: [] });
+    expect(fs.readFileSync(missingEnv, 'utf-8')).toContain('GITLAB_URL=http://created');
+  });
 });
 
 describe('项目配置', () => {
