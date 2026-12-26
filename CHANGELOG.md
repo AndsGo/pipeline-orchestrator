@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-12-26
+
+跨平台（Linux / macOS / Windows）干净克隆环境与 Ubuntu CI 全绿加固补丁，并同步配套插件仓库 `pipeline-plugin` `v0.16.3` 主干：
+
+### 修复
+- **Linux / macOS 工单分支探测去 Shell 化**（`src/implementProgress.ts`）：将 `detectTicketBranch` 与 `ticketArtifactDirs` 的 `git branch --format=%(refname:short)` / `git worktree` 调用由 `execSync` 改为无 Shell 的 `execFileSync` 参数数组直传，彻底消除 POSIX `/bin/sh` 下括号子壳语法报错与 `*<工单号>*` 通配符误展开导致分支识别返回空的问题。
+- **全新克隆尚无 `.env` 时的 Web 控制台容错**（`src/console/api.ts`）：`readEnvView`、`readProjectsView` 与 `writeEnvChanges` 在根 `.env` 尚未创建时安全返回 `mtime: 0` 与空项目列表（首次保存自动落盘创建），消除无 `.env` 启动控制台访问 `/api/projects`、`/api/agents` 时的 `ENOENT` 异常。
+- **跨平台单测路径与配套 `pipeline-plugin` 主干对齐**（`src/__tests__/requirements.test.ts`、`src/__tests__/hardening.test.ts`）：移除单测中的 Windows 盘符硬编码，统一使用 `os.tmpdir()` / `path.resolve` 跨平台绝对路径；同步合入发布 `AndsGo/pipeline-plugin` `v0.16.3` 主干，确保 `npm run init`、`Dockerfile` 与 Ubuntu Node 20 / 22 CI 全量 `66` 个测试文件（`786` 项测试）开箱全绿。
+
 ## [0.10.0] — 2026-12-24
 
 面向外部开发者与开源社区的「30 秒免飞书试聊沙箱、10 分钟交互式接入向导、样板演练仓、容器化常驻与多 IM 端口适配」全链路开箱体验升级（P0 → P2）：
