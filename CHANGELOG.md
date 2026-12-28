@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-28
+
+Phase 1（真实耗时与成本削减）：在不引入任何外部向量库依赖的前提下，为业务 `/run` 诊断补齐历史案例复用、同库批量探测纪律与高频慢查询离线聚类推荐：
+
+### 新增
+- **本地情景案例记忆（零外部向量库）**（`src/memory/caseIndex.ts`、`src/daemon/handlers/run.ts`、`src/__tests__/caseIndex.test.ts`）：在非斜杠指令、非元对话的 `/run` 首轮，按同项目、30 天窗口、非反问/异常兜底且 `evidence` 非空的 `answer` 卡片执行 `0ms` 本地检索；切词前先剥离整段口语模板词、引用块与单号实体，按内容相关度 + 时效加权 + 标题去重注入 Top 1～2 条已核实结论与路径/库表作为排查起点（强制注明须核实当前单据最新状态，支持 `PIPELINE_CASE_MEMORY=off` 关闭）。
+- **同库合并只读单脚本探测纪律**（`src/daemon/adhoc.ts`、`src/__tests__/businessRoute.test.ts`）：在业务单点快查与按需扩查护栏中强约束将同一只读库的多表、日志/队列窄窗与 `ir_module_module` 配置核对合并写入 1～2 个结构化只读脚本（落盘 `scratchDir`），禁止拆成 `p1.py`、`p2.py`、`p3.py` 逐表往返。
+- **高频慢查询半自动快捷脚本推荐器**（`src/suggestShortcuts.ts`、`scripts/suggest-shortcuts.ts`、`src/__tests__/suggestShortcuts.test.ts`、`package.json`、`scripts/README.md`）：新增 `npm run suggest-shortcuts`（支持 `--days`、`--min-count`、`--min-seconds`、`--project`、`--json`），离线扫描聚类 `data/adhoc/*.md` 中重复的高耗时业务问法，提取 `evidence` / `internalHandoff` 库表线索并输出可评审的 `shortcuts.json` 草案。
+
 ## [0.11.0] — 2026-12-28
 
 面向非技术业务人员的「流式进度卡片体感提速、防轮转失忆、代码新鲜度防线、出件箱安全隔离与需求池多维表格闭环」升级：
