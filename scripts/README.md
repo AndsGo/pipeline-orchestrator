@@ -12,6 +12,7 @@
 | `npm run add-project`（`scripts/add-project.ts`） | **接入新项目**：校验仓库路径与工单号前缀冲突，自动备份 `.env` 并增量写入 `PIPELINE_PROJECTS` |
 | `npm run list-chats`（`scripts/list-chats.mjs`） | 列出当前飞书机器人所在的所有群聊名称及 `oc_` 开头的 `chat_id` |
 | `npm run system-map`（`scripts/system-map.ts`） | 为目标项目生成或更新系统能力地图（辅助研发阶段快速定位模块） |
+| `npm run suggest-shortcuts`（`scripts/suggest-shortcuts.ts`） | 离线扫描 `data/adhoc/` 留痕，聚类高频/高耗时重复业务查询并生成 `shortcuts.json` 候选草案（支持 `--days`、`--min-count`、`--project`、`--json`） |
 
 ## 2. 常驻服务启停与看门狗（Windows PowerShell / Linux & macOS Bash）
 

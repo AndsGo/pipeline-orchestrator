@@ -1185,4 +1185,15 @@ describe('Business-first deterministic /run routing, escalation, and image fallb
     // oc_biz last-run pointer MUST remain sess_bound_orig_msg, NOT overwritten by sess_empty_askback!
     expect(readChatLastRun('oc_biz')?.sessionId).toBe('sess_bound_orig_msg');
   });
+
+  it('enforces batched single-script read-only query discipline in both quick and scope diagnostic guards', () => {
+    const quick = composeBusinessDiagnosticGuard('排查 ALJ010476 为什么不能刊登', false);
+    expect(quick).toContain('同库合并单脚本探测');
+    expect(quick).toContain('严禁拆成 p1.py、p2.py、p3.py');
+    expect(quick).toContain('ir_module_module');
+
+    const scope = composeBusinessDiagnosticGuard('导出同批受影响清单', false);
+    expect(scope).toContain('同库合并脚本查询');
+    expect(scope).toContain('合并为 1～2 个结构化只读脚本');
+  });
 });

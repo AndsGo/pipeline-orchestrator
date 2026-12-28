@@ -9,7 +9,8 @@ import { type ChatRef, chatIdOf, rootIdOf } from '../../ports.js';
 import { isProgressCardEnabled } from '../../progress.js';
 import { executeShortcut, findProjectShortcut } from '../../shortcuts.js';
 import type { CommandOf, DaemonContext } from '../context.js';
-import { isBusinessAudience, isExplicitMutationRequest } from '../adhoc.js';
+import { isBusinessAudience, isExplicitMutationRequest, isMetaChitchatQuery } from '../adhoc.js';
+import { isCaseMemoryEnabled, recallRelevantCases, renderCaseMemoryBrief } from '../../memory/caseIndex.js';
 
 export async function handle(ctx: DaemonContext, c: CommandOf<'run'>, sender: string, chat?: ChatRef): Promise<void> {
   const { port, projects, cfg, log } = ctx;
@@ -111,12 +112,17 @@ export async function handle(ctx: DaemonContext, c: CommandOf<'run'>, sender: st
     }
   }
   if (!rootIdOf(chat) && (!port.startProgress || !isProgressCardEnabled())) await port.notify('执行', `在 ${project.alias} 上执行：${cleanDisplayTitle(c.text, 80)}…`, chat);
-  // 命中相关经验/术语就带上（无关时为空串，简单问题不受噪音干扰）；斜杠指令不能前置任何文字，否则展不开
+  // 命中相关经验/术语/近期同类历史案例就带上（无关时为空串，简单问题不受噪音干扰）；斜杠指令不能前置任何文字，否则展不开
   const kbBrief = isSlashCmd ? '' : await fetchKnowledgeBrief(c.text, project.alias, 6, { businessAudience: isBusinessAudience(project.repo) });
   const glBrief = isSlashCmd ? '' : await fetchGlossaryBrief(c.text, project.alias);
+  const caseHits = !isSlashCmd && isCaseMemoryEnabled() && !isMetaChitchatQuery(c.text)
+    ? recallRelevantCases(c.text, project.alias, { limit: 2 })
+    : [];
+  const caseBrief = renderCaseMemoryBrief(caseHits);
   // 条目行以「- **」开头；此前用 行数-3 推算，恒少报一条（1 头 + N 条 + 1 空行）——日志不许撒谎，哪怕小事
   if (kbBrief) log(`  注入知识提示 ${kbBrief.split('\n').filter((l) => l.startsWith('- **')).length} 条`);
   if (glBrief) log(`  注入术语 ${glBrief.split('\n').filter((l) => l.startsWith('- 「')).length} 条`);
-  const brief = [glBrief, kbBrief].filter(Boolean).join('\n');
+  if (caseHits.length) log(`  注入同类历史案例 ${caseHits.length} 条（最高分 ${caseHits[0].score}）`);
+  const brief = [glBrief, kbBrief, caseBrief].filter(Boolean).join('\n');
   await ctx.execAdhoc(project, c.text, `${brief ? `${brief}\n---\n` : ''}${c.text}`, slashRisks, 0, { chat, requester: sender, sourceMessageIds });
 }

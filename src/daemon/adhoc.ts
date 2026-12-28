@@ -97,7 +97,8 @@ export function composeBusinessDiagnosticGuard(commandText: string, hasBoundShee
       '【业务按需扩查与导出纪律】',
       '1. 允许按用户本轮要求执行批量影响面统计，或在出件箱生成 CSV/XLSX 清单（编排器会自动转为飞书在线表格并挂到卡片按钮，无需另写多余的 .md/.txt 说明文件；任何 .py/.sh/.sql 临时探针脚本必须写到专用临时工作目录，严禁放入出件箱，且导出文件中严禁包含任何数据库密码或连接凭据）；优先复用上轮会话或 internalHandoff 中已锁定的库表、错误特征与时间窗口，避免重头翻查代码。',
       '2. 大表时间边界与 45s 超时护栏：严禁对队列/日志等大表做无时间上下界的裸全表扫描，WHERE 必须带明确的日期/时间区间或索引列；只读连库须显式带 45 秒语句超时（如 psycopg2 传 options="-c statement_timeout=45000 -c default_transaction_read_only=on"）。若遇超时，最多将时间窗口收窄（如缩至 1 小时～1 天内或加 LIMIT 抽样）重试 1 次并在结果中说明采样范围，严禁反复盲目重跑。',
-      '3. 边界与轮次红线：除本轮专属出件箱目录与专用临时工作目录外，严禁读取或搜索 pipeline-orchestrator/data、pipeline-orchestrator/logs 等编排器自身运行目录；若累计达到 20 轮工具调用仍未收口，必须停止发散支线，立即汇总已查明事实输出 JSON。',
+      '3. 同库合并脚本查询（严禁一表一脚本）：多维度统计或导出清单时，须将同一只读数据库的多表查询合并为 1～2 个结构化只读脚本（脚本落盘专用临时工作目录，结果 CSV/XLSX 写入出件箱），禁止按表或按字段拆成零散小脚本逐轮试探。',
+      '4. 边界与轮次红线：除本轮专属出件箱目录与专用临时工作目录外，严禁读取或搜索 pipeline-orchestrator/data、pipeline-orchestrator/logs 等编排器自身运行目录；若累计达到 20 轮工具调用仍未收口，必须停止发散支线，立即汇总已查明事实输出 JSON。',
     ].join('\n');
   }
   return [
@@ -108,6 +109,7 @@ export function composeBusinessDiagnosticGuard(commandText: string, hasBoundShee
     '4. 严禁自发扩大范围普查：首轮禁止自发对日志/队列/业务大表跑跨天或全表 COUNT/GROUP BY 统计「同窗口还有多少条失败」；若发现疑似批量或时间窗口特征，把已定位的库表名、错误特征与时间窗口写入 JSON 的 internalHandoff，并在 actions 最后提示：「如需统计同批受影响数量或导出清单，请在本话题 @我 回复『查影响面』或『导出同批清单』」。',
     '5. 禁止写冗余报告与脚本进出件箱：详细推理与依据直接放入 JSON 的 detail 字段，未要求导出表格/文件时严禁往出件箱额外写入 .md/.txt 分析报告文件；排查用的 .py/.sh/.sql 等临时探针脚本必须写入专用临时工作目录，严禁写入出件箱。',
     '6. 大表窄窗口与 20s 超时护栏：查队列/日志等历史大表前，必须先从目标业务单据取出 create_date/write_date，在 WHERE 中强制带上窄时间上下界（如单据时间前后 30 分钟）或主键范围，严禁裸跑无时间边界的 LIKE \'%...%\'；只读连库须显式带 20 秒语句超时（如 psycopg2 传 options="-c statement_timeout=20000 -c default_transaction_read_only=on"）。若遇超时，最多收窄时间窗口至 1 小时内重试 1 次，严禁原样或无索引盲目重跑。',
+    '7. 同库合并单脚本探测（严禁一表一脚本）：针对同一个只读数据库（主业务库或只读从库），必须将目标单据主表、关联子表、日志/队列窄窗记录、配置/模块版本核对（如 ir_module_module / 关键配置项）合并写入 1 个只读 Python/SQL 探针脚本（落盘专用临时工作目录）一次性查询并结构化打印；严禁拆成 p1.py、p2.py、p3.py 等每表一个脚本逐轮往返。若首脚本揭示新的关联主键或异常线索，最多再补 1 个汇总复核脚本收口。',
   ].join('\n');
 }
 
