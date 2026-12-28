@@ -107,10 +107,31 @@ describe('threads：话题 = 会话（设计稿 2026-09-09-thread-context）', (
       detail: '详情',
       risks: [],
       actions: [],
-      evidence: [],
+      evidence: ['aliexpress_image_selection.py:115/178/196 硬过滤低风险图', 'hbo_image_infringement_process id=133928 failed'],
       internalHandoff: { desc_blocked: ['ALD030713'], pass_count: 21 },
     })}\n\`\`\``;
-    expect(compactRounds([{ command: '继续分析口径', output: objHandoffOut }])[0].output).toContain('交接锚点：{"desc_blocked":["ALD030713"]');
+    const objDigest = compactRounds([{ command: '继续分析口径', output: objHandoffOut }])[0].output;
+    expect(objDigest).toContain('已核实依据：aliexpress_image_selection.py:115/178/196 硬过滤低风险图；hbo_image_infringement_process id=133928 failed');
+    expect(objDigest).toContain('交接锚点：{"desc_blocked":["ALD030713"]');
+
+    // 长交接锚点不再在 400 字处被腰斩（上限提升至 1200 字）
+    const longHandoff = `${'关键库表=hbo_product_pool;'.repeat(30)}TAIL_ANCHOR_KEEP_ME`;
+    const longDigest = compactRounds([
+      {
+        command: '查详情',
+        output: `\`\`\`output-result\n${JSON.stringify({
+          summary: '结论摘要',
+          detail: '详',
+          risks: [],
+          actions: [],
+          evidence: ['file.py:42 关键行'],
+          internalHandoff: longHandoff,
+        })}\n\`\`\``,
+      },
+    ])[0].output;
+    expect(longHandoff.length).toBeGreaterThan(600);
+    expect(longDigest).toContain('TAIL_ANCHOR_KEEP_ME');
+    expect(expiredSessionBrief({ ...base, run: run({ transcript: [{ command: '查详情', output: objHandoffOut }] }) })!).toContain('不要仅凭猜测或无关旧开关推翻前轮结论');
     expect(expiredSessionBrief({ ...base, run: undefined })).toBeNull();
   });
 

@@ -41,7 +41,22 @@ vi.mock('../events.js', async (orig) => ({
 }));
 vi.mock('../ticket.js', async (orig) => ({ ...(await orig<typeof import('../ticket.js')>()), readSnapshot: vi.fn(() => null) }));
 
-const { afterReqTurn, beginReqTurn, failReqTurn, recoverReqs, confirmLoop, isClosure, onTicketClosed, pumpQueue, remindStale, scheduleLoop, startReq } = await import('../daemon/reqFlow.js');
+const {
+  afterReqTurn,
+  beginReqTurn,
+  failReqTurn,
+  recoverReqs,
+  confirmLoop,
+  isClosure,
+  onTicketClosed,
+  pumpQueue,
+  remindStale,
+  scheduleLoop,
+  SCHEDULE_TICKET,
+  startReq,
+  syncReqsFromBitable,
+  handleReqFeedbackCard,
+} = await import('../daemon/reqFlow.js');
 const { DROPPED } = await import('../feishu/port.js');
 const { execAdhoc, runFollowup } = await import('../daemon/adhoc.js');
 
@@ -213,14 +228,17 @@ interface Fake {
   started: Array<[string, string, string, string | undefined]>;
   adhoc: Array<{ prompt: string; chat?: ChatRef; resume?: string }>;
   followups: string[];
+  deliveryCards: Array<{ card: Record<string, unknown>; to?: ChatRef }>;
+  dropped: string[];
 }
 
-function fakeCtx(script: { gate?: GateDecision; choose?: string; start?: (t: string) => string } = {}): Fake {
-  const f: Omit<Fake, 'ctx'> = { notify: [], gates: [], chooses: [], started: [], adhoc: [], followups: [] };
+function fakeCtx(script: { gate?: GateDecision; choose?: string; chooseActor?: string; start?: (t: string) => string } = {}): Fake {
+  const f: Omit<Fake, 'ctx'> = { notify: [], gates: [], chooses: [], started: [], adhoc: [], followups: [], deliveryCards: [], dropped: [] };
   const port = {
     notify: async (t: string, m: string, chat?: ChatRef) => void f.notify.push([t, m, chat]),
-    chooseOption: async (ticket: string, _q: string, options: string[], _to?: ChatRef, opts?: { allowed?: string[] }) => {
+    chooseOption: async (ticket: string, _q: string, options: string[], _to?: ChatRef, opts?: { allowed?: string[]; onActor?: (actor: string | undefined) => void }) => {
       f.chooses.push({ ticket, options, allowed: opts?.allowed });
+      if (script.chooseActor) opts?.onActor?.(script.chooseActor);
       return script.choose ?? options[0];
     },
     confirmGate: async (ticket: string, gate: string, summary: string, _c: string[], _d?: string, opts?: { allowed?: string[] }) => {
@@ -231,9 +249,16 @@ function fakeCtx(script: { gate?: GateDecision; choose?: string; start?: (t: str
     sendDashboard: async () => {},
     sendStatus: async () => {},
     sendResult: async () => undefined,
+    sendReqDeliveryCard: async (card: Record<string, unknown>, to?: ChatRef) => {
+      f.deliveryCards.push({ card, to });
+      return 'om_delivery_card';
+    },
     pendingLabels: () => [],
     openThread: async () => 'om_root',
-    dropPending: () => 0,
+    dropPending: (id: string) => {
+      f.dropped.push(id);
+      return 1;
+    },
   } as unknown as DaemonPort;
   const ctx: DaemonContext = {
     projects: PROJECTS.map((p) => ({ ...p })),
@@ -434,8 +459,8 @@ describe('需求流程', () => {
     await settle();
     expect(f.gates[0]).toMatchObject({ ticket: 'REQ-001', gate: '需求确认', allowed: ['ou_req', 'ou_owner'] });
     expect(f.chooses[0]).toMatchObject({ ticket: 'REQ-001', allowed: ['ou_owner'] });
-    // REQ-002 不存在 → 不给「并入」选项
-    expect(f.chooses[0].options).toEqual(['排期', '搁置', '不做']);
+    // REQ-002 不存在 → 不给「并入」选项；主按钮「排期」+ 次按钮「自动建单开发」
+    expect(f.chooses[0].options).toEqual(['排期', '自动建单开发', '搁置', '不做']);
     expect(readReq('REQ-001')).toMatchObject({ status: '搁置', title: '数据域快速查出未设权限的表', rounds: 1 });
   });
 
@@ -470,8 +495,17 @@ describe('需求流程', () => {
     expect(f.followups).toHaveLength(0);
   });
 
-  it('排期 → 按拆分建两张单，编号不撞，intake 带澄清问答；全部建完 → 已转工单', async () => {
-    const f = fakeCtx({ choose: '排期' });
+  it('默认「排期」走外部开发主路径：状态进「开发中」，不建内部 AI 工单，并在原话题通知', async () => {
+    const f = fakeCtx({ choose: '排期', chooseActor: 'ou_owner' });
+    seed({ status: '待排期', brief: BRIEF, splits: parseBrief(BRIEF)!.splits });
+    await scheduleLoop(f.ctx, 'REQ-001');
+    expect(f.started).toHaveLength(0);
+    expect(readReq('REQ-001')).toMatchObject({ status: '开发中', tickets: [], assignee: 'ou_owner' });
+    expect(f.notify.at(-1)?.[1]).toContain('开发中');
+  });
+
+  it('次选「自动建单开发」 → 按拆分建两张单，编号不撞，intake 带澄清问答；全部建完 → 已转工单', async () => {
+    const f = fakeCtx({ choose: SCHEDULE_TICKET });
     loads.tickets = ['LS-018'];
     loads.events = { 'LS-018': [{ ts: new Date().toISOString(), type: 'done', summary: '闭环：…' }] };
     seed({ status: '待排期', brief: BRIEF, splits: parseBrief(BRIEF)!.splits });
@@ -526,5 +560,160 @@ describe('需求流程', () => {
     await settle();
     expect(f.chooses).toHaveLength(1);
     expect(remindStale(f.ctx, later)).toEqual([]);
+  });
+
+  it('处理人流转：项目配了 owner 时新建默认继承；未配 owner 时排期拍板人自动认领；已有处理人不被覆盖', async () => {
+    const fWithOwner = fakeCtx();
+    await startReq(fWithOwner.ctx, '加一个批量删除入口', 'ou_requester_1', 'oc_lake');
+    expect(readReq('REQ-001')?.assignee).toBe('ou_owner');
+
+    // 未配 owner 的项目：新建时 assignee 未分配，点击排期卡的实际操作人自动认领为处理人
+    const fNoOwner = fakeCtx({ choose: '排期', chooseActor: 'ou_pm_claimer' });
+    fNoOwner.ctx.projects = [{ alias: 'odoo-product', repo: 'D:/x/odoo', prefix: 'OP', chatId: 'oc_odoo' }];
+    fNoOwner.ctx.cfg.defaultProject = 'odoo-product';
+    await startReq(fNoOwner.ctx, '修复扫描覆盖缺口', 'ou_requester_2', 'oc_odoo');
+    expect(readReq('REQ-002')?.assignee).toBeUndefined();
+
+    saveReq({ ...readReq('REQ-002')!, status: '待排期', brief: BRIEF, splits: ['单张工单'] });
+    await scheduleLoop(fNoOwner.ctx, 'REQ-002');
+    expect(readReq('REQ-002')?.assignee).toBe('ou_pm_claimer');
+
+    // 已手动指定了处理人时，排期点击不会覆盖既有处理人
+    saveReq({ ...readReq('REQ-001')!, assignee: 'ou_dev_assigned', status: '待排期', brief: BRIEF, splits: ['单张工单'] });
+    const fKeep = fakeCtx({ choose: '搁置', chooseActor: 'ou_owner' });
+    await scheduleLoop(fKeep.ctx, 'REQ-001');
+    expect(readReq('REQ-001')).toMatchObject({ status: '搁置', assignee: 'ou_dev_assigned' });
+  });
+
+  it('多维表格反向同步：填了交付说明并改「已交付」立即回原话题发交付验收卡且幂等不重发；未填交付说明先给 60s 缓冲期', async () => {
+    const f = fakeCtx();
+    const r1 = seed({
+      status: '待排期',
+      requester: 'ou_acb9fa8eedbcd44b2855931d9d2210f2',
+      card: { ...CARD, expected: '列表页直接展示未设权限标签', acceptance: '管理员打开列表一眼可见' },
+      bitableSync: { status: '待排期', assignee: '', deliveryNote: '' },
+    });
+
+    const remoteRows = [
+      {
+        recordId: 'rec_1',
+        id: r1.id,
+        status: '开发中',
+        assigneeId: 'ou_ece4c12b64aad4ee913dbbbe01698a5e',
+        assigneeName: '李四',
+        hasAssigneeColumn: true,
+        deliveryNote: '',
+        hasDeliveryNoteColumn: true,
+      },
+    ];
+    const fakeBoard = {
+      hasPendingReqWrite: () => false,
+      listReqRows: async () => remoteRows,
+    } as unknown as import('../bitable/client.js').BitableBoard;
+
+    const t0 = Date.parse('2026-12-26T08:00:00.000Z');
+    // 1) 在多维表格改为「开发中」并指派处理人 → 本地同步状态与处理人，并作废旧挂起卡
+    const res1 = await syncReqsFromBitable(f.ctx, { board: fakeBoard, now: t0 });
+    expect(res1).toEqual({ synced: ['REQ-001'], notified: [] });
+    expect(f.dropped).toContain('REQ-001');
+    expect(readReq('REQ-001')).toMatchObject({
+      status: '开发中',
+      assignee: 'ou_ece4c12b64aad4ee913dbbbe01698a5e',
+      assigneeName: '李四',
+    });
+
+    // 2) 在多维表格先把状态改为「已交付」，但还没来得及敲「交付说明」 → 进入 60s 缓冲期，暂不发通知
+    remoteRows[0].status = '已交付';
+    const res2 = await syncReqsFromBitable(f.ctx, { board: fakeBoard, now: t0 + 10_000, deliveryGraceMs: 60_000 });
+    expect(res2).toEqual({ synced: ['REQ-001'], notified: [] });
+    expect(f.deliveryCards).toHaveLength(0);
+    expect(readReq('REQ-001')?.deliveryPendingSince).toBeTruthy();
+
+    // 3) 20s 后用户在多维表格补上了「交付说明」 → 无需等满 60s，当轮立即在原话题发出交付验收卡
+    remoteRows[0].deliveryNote = '已在数据域列表页上线「未覆盖权限」红色角标';
+    const res3 = await syncReqsFromBitable(f.ctx, { board: fakeBoard, now: t0 + 30_000, deliveryGraceMs: 60_000 });
+    expect(res3).toEqual({ synced: ['REQ-001'], notified: ['REQ-001'] });
+    expect(f.deliveryCards).toHaveLength(1);
+    expect(f.deliveryCards[0].to).toEqual({ chatId: 'oc_lake', rootId: 'om_root' });
+    const cardJson = JSON.stringify(f.deliveryCards[0].card);
+    expect(cardJson).toContain('ou_acb9fa8eedbcd44b2855931d9d2210f2');
+    expect(cardJson).toContain('已在数据域列表页上线「未覆盖权限」红色角标');
+    expect(cardJson).toContain('李四');
+    expect(readReq('REQ-001')?.deliveryNotifiedAt).toBeTruthy();
+
+    // 4) 后续轮询幂等：不会重复发卡
+    const res4 = await syncReqsFromBitable(f.ctx, { board: fakeBoard, now: t0 + 90_000, deliveryGraceMs: 60_000 });
+    expect(res4).toEqual({ synced: [], notified: [] });
+    expect(f.deliveryCards).toHaveLength(1);
+  });
+
+  it('交付验收卡回调：路人点击拒绝；提出人点通过记已验收；点效果不符自动退回「开发中」并 @处理人，再次交付可重发通知', async () => {
+    const f = fakeCtx();
+    seed({
+      status: '已交付',
+      requester: 'ou_acb9fa8eedbcd44b2855931d9d2210f2',
+      assignee: 'ou_ece4c12b64aad4ee913dbbbe01698a5e',
+      assigneeName: '李四',
+      deliveryNote: '首版已上线',
+      deliveryNotifiedAt: '2026-12-26T08:00:30.000Z',
+    });
+
+    // 1) 无关群友点击 → denied
+    const denied = await handleReqFeedbackCard(
+      f.ctx,
+      { kind: 'req-feedback', key: 'REQ-001', answer: 'pass' },
+      undefined,
+      'ou_passerby_9999999999999999999999',
+    );
+    expect(denied).toBe('denied');
+
+    // 2) 提出人反馈「效果不符」 → 状态退回「开发中」，清空 deliveryNotifiedAt，并在话题里 @处理人
+    const issueCard = await handleReqFeedbackCard(
+      f.ctx,
+      { kind: 'req-feedback', key: 'REQ-001', answer: 'issue' },
+      '子表还没有显示角标',
+      'ou_acb9fa8eedbcd44b2855931d9d2210f2',
+    );
+    expect(typeof issueCard).toBe('object');
+    const reopened = readReq('REQ-001')!;
+    expect(reopened.status).toBe('开发中');
+    expect(reopened.verificationStatus).toBe('待跟进');
+    expect(reopened.deliveryNotifiedAt).toBeUndefined();
+    expect(reopened.note).toContain('验收反馈待跟进：子表还没有显示角标');
+    expect(f.notify.at(-1)?.[1]).toContain('ou_ece4c12b64aad4ee913dbbbe01698a5e');
+
+    // 3) 修复后重新在多维表格改为「已交付」→ 能再次触发交付卡通知，提出人点「验证通过」闭环
+    saveReq({ ...reopened, bitableSync: { status: '开发中', assignee: reopened.assignee, deliveryNote: '首版已上线' } });
+    const fakeBoard = {
+      hasPendingReqWrite: () => false,
+      listReqRows: async () => [
+        {
+          recordId: 'rec_1',
+          id: 'REQ-001',
+          status: '已交付',
+          assigneeId: reopened.assignee,
+          assigneeName: '李四',
+          hasAssigneeColumn: true,
+          deliveryNote: '已补齐子表权限角标',
+          hasDeliveryNoteColumn: true,
+        },
+      ],
+    } as unknown as import('../bitable/client.js').BitableBoard;
+    const res = await syncReqsFromBitable(f.ctx, { board: fakeBoard, now: Date.now() + 60_000 });
+    expect(res.notified).toEqual(['REQ-001']);
+    expect(f.deliveryCards).toHaveLength(1);
+
+    const passCard = await handleReqFeedbackCard(
+      f.ctx,
+      { kind: 'req-feedback', key: 'REQ-001', answer: 'pass' },
+      '子表已确认正常',
+      'ou_acb9fa8eedbcd44b2855931d9d2210f2',
+    );
+    expect(typeof passCard).toBe('object');
+    expect(readReq('REQ-001')).toMatchObject({
+      status: '已交付',
+      verificationStatus: '已验收',
+    });
+    expect(readReq('REQ-001')?.note).toContain('提出人已确认验收通过：子表已确认正常');
   });
 });

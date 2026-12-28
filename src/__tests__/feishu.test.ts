@@ -1,7 +1,25 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gateCard, questionCard, statusCard, type CardAction } from '../feishu/card.js';
 import { attachmentRef, FeishuPort, isBotMentioned, parseMessageText, renderQuotedItems, splitTrailingRequest, textMessage, type QuotedItem } from '../feishu/port.js';
 import type { OpenQuestion } from '../types.js';
+
+let prevDataDir: string | undefined;
+let testDataDir: string;
+
+beforeEach(() => {
+  prevDataDir = process.env.PIPELINE_DATA_DIR;
+  testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-test-'));
+  process.env.PIPELINE_DATA_DIR = testDataDir;
+});
+
+afterEach(() => {
+  if (prevDataDir === undefined) delete process.env.PIPELINE_DATA_DIR;
+  else process.env.PIPELINE_DATA_DIR = prevDataDir;
+  fs.rmSync(testDataDir, { recursive: true, force: true });
+});
 
 const q: OpenQuestion = {
   id: 'Q1',
@@ -428,13 +446,23 @@ describe('引用/合并转发展开（renderQuotedItems）', () => {
   });
 });
 
-describe('chooseOption 只认选项（strictOptions）', () => {
-  it('自由文本不落位（真机事故回归：「它的回答我不会了」曾误确认建单）；选项前缀仍可解析', async () => {
+describe('chooseOption 只认选项（strictOptions）与多卡防劫持/作用域隔离/去重/TTL（2026-12-26 真机回归）', () => {
+  function makePort() {
     const sent: Record<string, unknown>[] = [];
     const fakeClient = {
-      im: { message: { create: async (req: Record<string, unknown>) => (sent.push(req), {}) } },
+      im: {
+        message: {
+          create: async (req: Record<string, unknown>) => (sent.push(req), {}),
+          reply: async (req: Record<string, unknown>) => (sent.push(req), {}),
+        },
+      },
     };
-    const port = new FeishuPort(fakeClient as never, null, { appId: 'a', appSecret: 's', chatId: 'c' });
+    const port = new FeishuPort(fakeClient as never, null, { appId: 'a', appSecret: 's', chatId: 'oc_main' });
+    return { port, sent };
+  }
+
+  it('自由文本不落位（真机事故回归：「它的回答我不会了」曾误确认建单）；选项前缀仍可解析', async () => {
+    const { port } = makePort();
     const p = port.chooseOption('指令', '怎么处理？', ['按 new 执行', '记为说明（/note）', '取消']);
     // 不匹配任何选项的自由文本：不落位，卡片继续等
     expect(port.tryAnswerByText('它的回答我不会了，你来整下', true)).toMatchObject({ status: 'none' });
@@ -442,6 +470,98 @@ describe('chooseOption 只认选项（strictOptions）', () => {
     // 选项前缀 + 补充说明：正常解析
     expect(port.tryAnswerByText('取消 我先问问同事', true)).toMatchObject({ status: 'resolved', answer: '取消' });
     expect(await p).toBe('取消');
+  });
+
+  it('挂着 2 张以上单选卡时绝不劫持无关业务提问；唯一匹配选项直接归位；公共选项给出清晰点卡提示（不含「选择 通过」）', async () => {
+    const { port } = makePort();
+    const p1 = port.chooseOption('转产品需求', '选方案', ['扫描覆盖对账补漏', '人工删除兜底入口', '取消'], { chatId: 'oc_main', rootId: 'om_t1' }, { allowed: ['ou_u1'], label: '方案选择' });
+    const p2 = port.chooseOption('Bug', '选项目', ['odoo-product', 'lakeghost', '取消'], { chatId: 'oc_main', rootId: 'om_t1' }, { allowed: ['ou_u1'], label: '项目选择' });
+
+    // 同一话题内发无关业务提问：0 命中 → status=none，绝不误报 ambiguous 吞掉提问
+    expect(port.tryAnswerByText('说明下原因，给出操作建议', false, undefined, 'ou_u1', { chatId: 'oc_main', rootId: 'om_t1' })).toEqual({ status: 'none' });
+    expect(port.tryAnswerByText('绩效', false, undefined, 'ou_u1', { chatId: 'oc_main', rootId: 'om_t1' })).toEqual({ status: 'none' });
+
+    // 两张卡都含「取消」：命中 2 张 → ambiguous，且提示点按钮而非无效的「选择 通过 / 全部通过」
+    const amb = port.tryAnswerByText('取消', false, undefined, 'ou_u1', { chatId: 'oc_main', rootId: 'om_t1' });
+    expect(amb.status).toBe('ambiguous');
+    if (amb.status === 'ambiguous') {
+      expect(amb.detail).toContain('转产品需求（方案选择）');
+      expect(amb.detail).toContain('Bug（项目选择）');
+      expect(amb.detail).not.toContain('选择 通过');
+      expect(amb.detail).not.toContain('全部通过');
+    }
+
+    // 仅唯一匹配第 1 张卡的专属选项 → 直接归位第 1 张卡
+    expect(port.tryAnswerByText('扫描覆盖对账补漏', false, undefined, 'ou_u1', { chatId: 'oc_main', rootId: 'om_t1' })).toMatchObject({
+      status: 'resolved',
+      label: '方案选择',
+      answer: '扫描覆盖对账补漏',
+    });
+    expect(await p1).toBe('扫描覆盖对账补漏');
+
+    // 剩下第 2 张卡可继续正常归位
+    expect(port.tryAnswerByText('odoo-product', false, undefined, 'ou_u1', { chatId: 'oc_main', rootId: 'om_t1' })).toMatchObject({
+      status: 'resolved',
+      answer: 'odoo-product',
+    });
+    expect(await p2).toBe('odoo-product');
+  });
+
+  it('话题与群作用域隔离：A 话题弹出的选择卡绝不跨话题拦截 B 话题或主线，主线临时卡也不跨入新子话题', async () => {
+    const { port } = makePort();
+    const pThreadA = port.chooseOption('转产品需求', '话题A方案', ['方案A', '取消'], { chatId: 'oc_main', rootId: 'om_thread_a' }, { allowed: ['ou_u1'], label: '方案选择' });
+    const pMain = port.chooseOption('执行', '主线续接确认', ['接着它', '不是'], { chatId: 'oc_main' }, { allowed: ['ou_u1'] });
+
+    // 用户在新话题 B 里即使恰好输入了「取消」或「接着它」，也不会误触发话题 A 或主线的卡片
+    expect(port.tryAnswerByText('取消', false, undefined, 'ou_u1', { chatId: 'oc_main', rootId: 'om_thread_b' })).toEqual({ status: 'none' });
+    expect(port.tryAnswerByText('接着它', false, undefined, 'ou_u1', { chatId: 'oc_main', rootId: 'om_thread_b' })).toEqual({ status: 'none' });
+    // 主线输入「方案A」不会跨进子话题 A 的临时选择卡
+    expect(port.tryAnswerByText('方案A', false, undefined, 'ou_u1', { chatId: 'oc_main' })).toEqual({ status: 'none' });
+    // 不同群更不会串扰
+    expect(port.tryAnswerByText('接着它', false, undefined, 'ou_u1', { chatId: 'oc_other' })).toEqual({ status: 'none' });
+
+    // 回到各自正确的作用域则正常归位
+    expect(port.tryAnswerByText('方案A', false, undefined, 'ou_u1', { chatId: 'oc_main', rootId: 'om_thread_a' })).toMatchObject({ status: 'resolved', answer: '方案A' });
+    expect(port.tryAnswerByText('接着它', false, undefined, 'ou_u1', { chatId: 'oc_main' })).toMatchObject({ status: 'resolved', answer: '接着它' });
+    expect(await pThreadA).toBe('方案A');
+    expect(await pMain).toBe('接着它');
+  });
+
+  it('同源 dedupeKey 防重与 TTL 自动过期回收（REQ-* 排期卡默认永不过期）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { port } = makePort();
+      // 同一张结果卡连点两次「转产品需求」：第一张自动作废（DROPPED），内存只留 1 张
+      const first = port.chooseOption('转产品需求', '选方案', ['方案A', '取消'], { chatId: 'oc_main', rootId: 'om_1' }, {
+        allowed: ['ou_u1'],
+        label: '方案选择',
+        dedupeKey: 'escalate:out-1:ou_u1',
+        ttlMs: 5_000,
+      });
+      const second = port.chooseOption('转产品需求', '选方案', ['方案A', '取消'], { chatId: 'oc_main', rootId: 'om_1' }, {
+        allowed: ['ou_u1'],
+        label: '方案选择',
+        dedupeKey: 'escalate:out-1:ou_u1',
+        ttlMs: 5_000,
+      });
+      expect(await first).toBe('__dropped__');
+      expect(port.pendingLabels()).toEqual(['方案选择']);
+
+      // REQ-* 负责人排期卡默认不设超时
+      const reqSchedule = port.chooseOption('REQ-016', 'REQ-016 等排期', ['排期', '搁置', '不做']);
+      expect(port.pendingLabels()).toEqual(['方案选择', '选择']);
+
+      // 推进时间超过临时卡 TTL：临时选择卡自动释放，REQ-016 排期卡依然保留
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(await second).toBe('__dropped__');
+      expect(port.pendingLabels()).toEqual(['选择']);
+      expect(port.pendingLabels('REQ-016')).toEqual(['选择']);
+
+      port.dropPending('REQ-016');
+      expect(await reqSchedule).toBe('__dropped__');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

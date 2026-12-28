@@ -36,6 +36,7 @@ import { parseCsv, trimEmpty } from '../sheetCsv.js';
 import { loadProjectShortcuts } from '../shortcuts.js';
 import { readSticky, writeSticky } from '../sticky.js';
 import { getThread, threadOfReq, threadOfTicket } from '../threads.js';
+import { formatProgressBody, type ProgressSnapshot } from '../progress.js';
 
 export const PLAYGROUND_CHAT_ID = 'oc_playground_local';
 export const PLAYGROUND_USER_ID = 'ou_playground_local_user';
@@ -80,7 +81,7 @@ export interface PlaygroundMessage {
   isThreadRoot?: boolean;
   quotedMessageId?: string;
   quotedPreview?: string;
-  kind: 'user' | 'notice' | 'result' | 'output' | 'choice' | 'confirm';
+  kind: 'user' | 'notice' | 'progress' | 'result' | 'output' | 'choice' | 'confirm';
   project?: string;
   tag?: string;
   title?: string;
@@ -406,10 +407,27 @@ export class PlaygroundRuntime {
         for (const g of this.pendingConfirms.values()) if (!ticket || g.ticket === ticket) out.push(`${g.ticket}:${g.mode === 'gate' ? '待审批' : '待确认'}`);
         return out;
       },
-      sendOutput: async (draft: OutputDraft, to?: ChatRef, resolution?: OutputResolution): Promise<string | undefined> => {
+      sendOutput: async (draft: OutputDraft, to?: ChatRef, resolution?: OutputResolution, opts?: { replaceMessageId?: string }): Promise<string | undefined> => {
         const chatId = chatIdOf(to) ?? PLAYGROUND_CHAT_ID;
         const rootId = rootIdOf(to);
         const rec = createOutputRecord(draft, { chatId, rootId }, resolution ?? resolveOutput(draft.repo, draft.stage, draft.override));
+        const replaceTarget = opts?.replaceMessageId
+          ? this.messages.find((m) => m.id === opts.replaceMessageId && m.kind === 'progress')
+          : undefined;
+        if (replaceTarget) {
+          replaceTarget.kind = 'output';
+          replaceTarget.project = draft.project;
+          replaceTarget.title = rec.title;
+          replaceTarget.outputId = rec.id;
+          replaceTarget.level = rec.level;
+          replaceTarget.color = undefined;
+          replaceTarget.text = undefined;
+          replaceTarget.footer = undefined;
+          replaceTarget.rootId = rootId;
+          bindOutputMessage(rec.id, replaceTarget.id);
+          this.saveToDisk();
+          return replaceTarget.id;
+        }
         const msg = this.appendMessage({
           role: 'bot',
           kind: 'output',
@@ -421,6 +439,43 @@ export class PlaygroundRuntime {
         });
         bindOutputMessage(rec.id, msg.id);
         return msg.id;
+      },
+      startProgress: async (snapshot: ProgressSnapshot, to?: ChatRef): Promise<string | undefined> => {
+        const { bodyMd, footer } = formatProgressBody(snapshot);
+        const msg: PlaygroundMessage = {
+          id: `pg_msg_${this.seq++}_${randomUUID().slice(0, 8)}`,
+          at: new Date().toISOString(),
+          role: 'bot',
+          kind: 'progress',
+          project: snapshot.project,
+          title: snapshot.heading,
+          text: bodyMd,
+          footer,
+          color: 'blue',
+          rootId: rootIdOf(to),
+        };
+        this.messages.push(msg);
+        return msg.id;
+      },
+      updateProgress: async (messageId: string, snapshot: ProgressSnapshot): Promise<boolean> => {
+        const target = this.messages.find((m) => m.id === messageId && m.kind === 'progress');
+        if (!target) return false;
+        const { bodyMd, footer } = formatProgressBody(snapshot);
+        target.title = snapshot.heading;
+        target.text = bodyMd;
+        target.footer = footer;
+        return true;
+      },
+      finishProgressError: async (messageId: string, title: string, body: string, footer?: string): Promise<boolean> => {
+        const target = this.messages.find((m) => m.id === messageId && m.kind === 'progress');
+        if (!target) return false;
+        target.kind = 'result';
+        target.color = 'orange';
+        target.title = title;
+        target.text = cleanDisplayMentions(body);
+        target.footer = footer;
+        this.saveToDisk();
+        return true;
       },
       showOutput: async (id: string, level: OutputLevel): Promise<boolean> => {
         const target = [...this.messages].reverse().find((m) => m.kind === 'output' && m.outputId === id);
@@ -581,12 +636,14 @@ export class PlaygroundRuntime {
       if (!fs.existsSync(file)) return;
       const raw = JSON.parse(fs.readFileSync(file, 'utf-8')) as StoredPlaygroundSession;
       if (Array.isArray(raw.messages)) {
-        this.messages = raw.messages.map((m) => {
-          // 进程重启后未决的内存 Promise 已消失，标记为已失效避免按钮悬空
-          if (m.kind === 'choice' && !m.resolvedAnswer) return { ...m, resolvedAnswer: '（服务重启，旧待选项已关闭）' };
-          if (m.kind === 'confirm' && !m.resolvedDecision) return { ...m, resolvedDecision: { approved: false, note: '服务重启，旧确认项已关闭' } };
-          return m;
-        });
+        this.messages = raw.messages
+          .filter((m) => m.kind !== 'progress')
+          .map((m) => {
+            // 进程重启后未决的内存 Promise 已消失，标记为已失效避免按钮悬空
+            if (m.kind === 'choice' && !m.resolvedAnswer) return { ...m, resolvedAnswer: '（服务重启，旧待选项已关闭）' };
+            if (m.kind === 'confirm' && !m.resolvedDecision) return { ...m, resolvedDecision: { approved: false, note: '服务重启，旧确认项已关闭' } };
+            return m;
+          });
         this.seq = this.messages.length + 1;
       }
       if (typeof raw.selectedProject === 'string') {
@@ -604,7 +661,7 @@ export class PlaygroundRuntime {
       const tmp = `${file}.tmp`;
       const payload: StoredPlaygroundSession = {
         selectedProject: this.selectedProject,
-        messages: this.messages.slice(-200),
+        messages: this.messages.filter((m) => m.kind !== 'progress').slice(-200),
       };
       fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
       fs.renameSync(tmp, file);

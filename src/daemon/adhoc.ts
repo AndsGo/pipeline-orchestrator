@@ -3,6 +3,7 @@ import path from 'node:path';
 import { writeAdhocRecord } from '../adhocLog.js';
 import { PLUGIN_DIR } from '../config.js';
 import {
+  cleanDisplayTitle,
   clearInterruptedRunFor,
   composeFollowupPrompt,
   composeRequirementDraftPrompt,
@@ -17,7 +18,8 @@ import {
   stripQuote,
   withRound,
 } from '../followup.js';
-import { collectOutbox, outboxDir, outboxPromptLine } from '../outbox.js';
+import { collectOutbox, outboxDir, outboxPromptLine, scratchDir, scratchPromptLine } from '../outbox.js';
+import { removeFile } from '../paths.js';
 import { applyCleanup, runSheetWorker } from '../sheetWriteback.js';
 import { type ChatRef, chatIdOf, outputMatchesOrigin, rootIdOf } from '../ports.js';
 import { describeProjects, resolveProject, type Project } from '../projects.js';
@@ -26,6 +28,7 @@ import { formatCost } from '../cost.js';
 import { CliExecutionError } from '../engine/errors.js';
 import { ExecutionConfigError } from '../engine/configuration.js';
 import { expiredSessionBrief, getThread, rememberThreadRun, sessionFresh, THREAD_SESSION_MAX_TOOL_TURNS, type ThreadRec } from '../threads.js';
+import { DROPPED } from '../feishu/port.js';
 import { MAX_EXPORT_SHEETS } from '../feishu/sheet.js';
 import { atText, isFeishuUserOpenId } from '../feishu/card.js';
 import { readProfile } from '../profile.js';
@@ -48,6 +51,8 @@ import {
 } from '../output/presentation.js';
 import { executeShortcut, findProjectShortcut } from '../shortcuts.js';
 import { isContinuePreviousRequest } from './businessRoute.js';
+import { isProgressCardEnabled, ProgressController } from '../progress.js';
+import { formatRepoFreshnessHint, inspectRepoFreshness } from '../repoFreshness.js';
 
 export function isBusinessAudience(repo: string): boolean {
   return audienceOf(readProfile(repo)) === 'business';
@@ -90,18 +95,18 @@ export function composeBusinessDiagnosticGuard(commandText: string, hasBoundShee
   if (isExplicitScopeOrExportRequest(commandText, hasBoundSheet)) {
     return [
       '【业务按需扩查与导出纪律】',
-      '1. 允许按用户本轮要求执行批量影响面统计，或在出件箱生成 CSV/XLSX 清单（编排器会自动转为飞书在线表格并挂到卡片按钮，无需另写多余的 .md/.txt 说明文件）；优先复用上轮会话或 internalHandoff 中已锁定的库表、错误特征与时间窗口，避免重头翻查代码。',
+      '1. 允许按用户本轮要求执行批量影响面统计，或在出件箱生成 CSV/XLSX 清单（编排器会自动转为飞书在线表格并挂到卡片按钮，无需另写多余的 .md/.txt 说明文件；任何 .py/.sh/.sql 临时探针脚本必须写到专用临时工作目录，严禁放入出件箱，且导出文件中严禁包含任何数据库密码或连接凭据）；优先复用上轮会话或 internalHandoff 中已锁定的库表、错误特征与时间窗口，避免重头翻查代码。',
       '2. 大表时间边界与 45s 超时护栏：严禁对队列/日志等大表做无时间上下界的裸全表扫描，WHERE 必须带明确的日期/时间区间或索引列；只读连库须显式带 45 秒语句超时（如 psycopg2 传 options="-c statement_timeout=45000 -c default_transaction_read_only=on"）。若遇超时，最多将时间窗口收窄（如缩至 1 小时～1 天内或加 LIMIT 抽样）重试 1 次并在结果中说明采样范围，严禁反复盲目重跑。',
-      '3. 边界与轮次红线：除本轮专属出件箱目录外，严禁读取或搜索 pipeline-orchestrator/data、pipeline-orchestrator/logs 等编排器自身运行目录；若累计达到 20 轮工具调用仍未收口，必须停止发散支线，立即汇总已查明事实输出 JSON。',
+      '3. 边界与轮次红线：除本轮专属出件箱目录与专用临时工作目录外，严禁读取或搜索 pipeline-orchestrator/data、pipeline-orchestrator/logs 等编排器自身运行目录；若累计达到 20 轮工具调用仍未收口，必须停止发散支线，立即汇总已查明事实输出 JSON。',
     ].join('\n');
   }
   return [
     '【业务单点快查纪律】',
     '1. 单点止血优先：本轮只针对用户指出的具体商品/任务/单据及直接关联代码定位「直接原因 + 界面处理动作」，查清后立即返回结构化 JSON（目标控制在 8～12 轮工具调用内收尾；累计满 15 轮必须停止发散支线立即总结输出）。',
     '2. 缺主语 0～1 轮内直接反问（严禁全模块盲猜或翻 git log 猜旧题）：若用户提问含「这个商品/这个问题/怎么让它可以刊登/继续未完结回复」等指代词，但当前提示词与会话历史中确实没有任何具体商品编码（如 ALX/ALJ/SKU）、单据号或明确报错特征，严禁通读业务模块代码或翻查 git log / 历史临时脚本猜测旧话题，必须在 0～1 轮内直接返回结构化 JSON 请用户附上商品/任务编码或引用对应消息。',
-    '3. 严禁跨界翻阅编排器目录：除本轮专属出件箱目录外，严禁读取或搜索 pipeline-orchestrator/data、pipeline-orchestrator/logs 等编排器自身目录去猜测上下文。',
+    '3. 严禁跨界翻阅编排器目录：除本轮专属出件箱目录与专用临时工作目录外，严禁读取或搜索 pipeline-orchestrator/data、pipeline-orchestrator/logs 等编排器自身目录去猜测上下文。',
     '4. 严禁自发扩大范围普查：首轮禁止自发对日志/队列/业务大表跑跨天或全表 COUNT/GROUP BY 统计「同窗口还有多少条失败」；若发现疑似批量或时间窗口特征，把已定位的库表名、错误特征与时间窗口写入 JSON 的 internalHandoff，并在 actions 最后提示：「如需统计同批受影响数量或导出清单，请在本话题 @我 回复『查影响面』或『导出同批清单』」。',
-    '5. 禁止写冗余报告文件：详细推理与依据直接放入 JSON 的 detail 字段，未要求导出表格/文件时严禁往出件箱额外写入 .md/.txt 分析报告文件。',
+    '5. 禁止写冗余报告与脚本进出件箱：详细推理与依据直接放入 JSON 的 detail 字段，未要求导出表格/文件时严禁往出件箱额外写入 .md/.txt 分析报告文件；排查用的 .py/.sh/.sql 等临时探针脚本必须写入专用临时工作目录，严禁写入出件箱。',
     '6. 大表窄窗口与 20s 超时护栏：查队列/日志等历史大表前，必须先从目标业务单据取出 create_date/write_date，在 WHERE 中强制带上窄时间上下界（如单据时间前后 30 分钟）或主键范围，严禁裸跑无时间边界的 LIKE \'%...%\'；只读连库须显式带 20 秒语句超时（如 psycopg2 传 options="-c statement_timeout=20000 -c default_transaction_read_only=on"）。若遇超时，最多收窄时间窗口至 1 小时内重试 1 次，严禁原样或无索引盲目重跑。',
   ].join('\n');
 }
@@ -224,10 +229,27 @@ export async function execAdhoc(
   // 写权限声明（2026-08-25 实测）：会话排查出 14 个文件要改，向用户开出「是否现在授予写入权限」的选项——
   // 白名单钉死在 daemon 里，续聊也不会变，这个授权不存在。改代码的正路是 /new 建单走流水线（有评审有 CI）。
   // 出件箱（src/outbox.ts）：每轮一个目录，会话把要交给人的文件写进去，结束后由编排器上传发到同一目标
-  const outbox = outboxDir(`${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const outbox = outboxDir(runId);
+  const scratch = scratchDir(runId);
   fs.mkdirSync(outbox, { recursive: true });
+  fs.mkdirSync(scratch, { recursive: true });
   let keepOutbox = false;
   let recorded = false;
+  const progress = port.startProgress && port.updateProgress && isProgressCardEnabled()
+    ? new ProgressController(
+        {
+          project: project.alias,
+          question: cleanDisplayTitle(commandText, 70),
+          heading: req ? `⏳ 正在整理需求 · ${project.alias}` : `⏳ 正在分析 · ${project.alias}`,
+        },
+        {
+          start: (snapshot) => port.startProgress!(snapshot, opts?.chat),
+          update: (messageId, snapshot) => port.updateProgress!(messageId, snapshot),
+        },
+      )
+    : undefined;
+  progress?.begin();
   // 在线表（feishu/sheet.ts）：会话绑了表就把最新内容导成 outbox/sheet.csv 给它读——人可能在网页里改过
   const boundSheet = opts?.prev?.sheet;
   const skipBoundSheetIo = Boolean(boundSheet && !req && isMetaChitchatQuery(commandText));
@@ -235,6 +257,7 @@ export async function execAdhoc(
   let sheetBefore: Record<string, string> | null = null;
   let sheetMeta = { totalCount: 0, skippedTitles: [] as string[] };
   if (boundSheet && port.sheets && !skipBoundSheetIo) {
+    progress?.push({ phase: 'reading', label: '📊 正在同步读取已绑定的在线表格' });
     try {
       sheetBefore = await port.sheets().exportDir(boundSheet, sheetDir, {
         maxSheets: MAX_EXPORT_SHEETS,
@@ -254,6 +277,18 @@ export async function execAdhoc(
       : '';
   const business = isBusinessAudience(project.repo);
   const metaChitchat = isMetaChitchatQuery(commandText);
+  let freshnessHint = '';
+  if (!req && !metaChitchat) {
+    try {
+      const freshness = await inspectRepoFreshness(project.repo);
+      if (freshness && freshness.behind > 0) {
+        log(`  ℹ 本地仓库 ${project.alias}（${freshness.branch}）落后 ${freshness.upstream} ${freshness.behind} 个提交，已向会话注入远端最新代码核对提示`);
+      }
+      freshnessHint = formatRepoFreshnessHint(freshness);
+    } catch {
+      /* 新鲜度检查为增强项，绝不阻断正常问答 */
+    }
+  }
   const readOnlyGuard = business && !slashRisks.length
     ? [
         '【业务只读边界】当前直接服务非技术业务人员：严禁通过 Bash 执行任何修改数据库、改动线上业务状态、修改仓库文件、推送镜像、部署或重启服务的操作（仅允许只读查询与在出件箱生成导出文件）；若诉求必须执行生产变更或改代码，请勿执行，直接说明原因并提示用户点击结果卡下方的「📝 转产品需求」或「🐞 报系统故障」按钮（严禁在回复中教业务人员手敲 /req 或 /bug 斜杠命令）。',
@@ -266,7 +301,7 @@ export async function execAdhoc(
   // 需求话题的访谈：第 3 轮起逼出《需求说明》（src/requirements.ts roundNudge）
   const buildPrompt = (core: string): string => {
     const nudge = reqNudgeFor(rootId, { skipInterviewPrompt: Boolean(req && core.includes('## 要填满的槽位')) });
-    const generic = `${core}${nudge}\n\n${sheetLine}（${outboxPromptLine(outbox)}）\n\n（结果会按用户选择的档位发到中文业务群，请全程用中文回复；结尾若有需要用户决定的问题，请逐条编号并给出可选项。你运行在无人值守环境：没有权限提示可点，工具不可用就是不可用——做不到的事直接说做不到，并给出替代路径。你没有 Edit/Write 工具，本会话与后续续聊都不会获得写权限，也不要用 Bash 改写仓库文件绕过限制——不要向用户提出「授予写入权限」这类不存在的选项；${reqGuidance}**不要把长任务放到后台然后结束会话**——你一结束就没人会「回来汇报」，出件箱目录也会被清理，后台进程的产物会丢；长任务在本会话内跑完并把产物写进出件箱，跑不完就分批：先交付已完成的部分，并明确告诉用户下一句说什么可以接着跑。${readOnlyGuard ? `\n${readOnlyGuard}` : ''}）`;
+    const generic = `${core}${nudge}\n\n${sheetLine}（${outboxPromptLine(outbox)}\n${scratchPromptLine(scratch)}）\n\n（结果会按用户选择的档位发到中文业务群，请全程用中文回复；结尾若有需要用户决定的问题，请逐条编号并给出可选项。你运行在无人值守环境：没有权限提示可点，工具不可用就是不可用——做不到的事直接说做不到，并给出替代路径。你没有 Edit/Write 工具，本会话与后续续聊都不会获得写权限，也不要用 Bash 改写仓库文件绕过限制——不要向用户提出「授予写入权限」这类不存在的选项；${reqGuidance}**不要把长任务放到后台然后结束会话**——你一结束就没人会「回来汇报」，出件箱目录也会被清理，后台进程的产物会丢；长任务在本会话内跑完并把产物写进出件箱，跑不完就分批：先交付已完成的部分，并明确告诉用户下一句说什么可以接着跑。${freshnessHint ? `\n${freshnessHint}` : ''}${readOnlyGuard ? `\n${readOnlyGuard}` : ''}）`;
     return req ? `${nudge}\n\n## 本轮输入材料（不是技能调用指令）\n${core}` : `${generic}\n\n${composeOutputInstructions()}\n内部工具名称、调用参数和交接说明仅留在执行日志，不默认放进业务摘要或详情。`;
   };
   let prompt = buildPrompt(corePrompt);
@@ -282,6 +317,7 @@ export async function execAdhoc(
       maxTurns: 40,
       budgetUsd: Number(process.env.PIPELINE_RUN_BUDGET ?? 3),
       pluginDir: PLUGIN_DIR,
+      onProgress: progress ? (ev: import('../progress.js').ProgressEvent) => progress.push(ev) : undefined,
     };
     const maxRunTurns = frozenSnapshot?.maxTurns ?? baseRunOpts.maxTurns;
     const hasImages = !req && (hasSavedImages(commandText) || hasSavedImages(corePrompt));
@@ -299,6 +335,7 @@ export async function execAdhoc(
     ): Promise<Awaited<ReturnType<typeof engine.runText>> | null> => {
       if (!sessionId) return null;
       log(`  ⚠ 单次执行触达工具轮数上限（已跑 ${priorTurns} 轮），自动发起 1 轮无工具收尾总结抢救（session=${sessionId.slice(0, 8)}）`);
+      progress?.push({ phase: 'rescuing', label: '📝 已完成主要排查，正在汇总最终结论' });
       try {
         const rescued = await engine.runText({
           ...baseRunOpts,
@@ -330,10 +367,12 @@ export async function execAdhoc(
         if (rescued) r = rescued;
       } else if (r.isError && opts?.resumeSessionId && opts.prev && !req && isContextOverflowError(r.text)) {
         log('  ⚠ 原会话上下文超长（Prompt is too long），沿用原执行配置切换新会话自动重试');
+        progress?.push({ phase: 'preparing', label: '🔄 正在优化上下文继续排查' });
         prompt = buildPrompt(buildRolloverPrompt(commandText, getThread(rootId), opts.prev));
         r = await engine.runText({ ...baseRunOpts, prompt });
       } else if (r.isError && hasImages && textClues.length >= 4 && !isContextOverflowError(r.text)) {
         log('  ⚠ 带图会话执行异常，检测到有效文字线索，剥离图片路径自动降级纯文本重试一次');
+        progress?.push({ phase: 'preparing', label: '🔄 正在优化上下文继续排查' });
         prompt = buildImageTextFallbackPrompt();
         r = await engine.runText({ ...baseRunOpts, prompt });
       }
@@ -355,10 +394,12 @@ export async function execAdhoc(
         else throw err;
       } else if (opts?.resumeSessionId && opts.prev && !req && isContextOverflowError((err as Error).message)) {
         log('  ⚠ 原会话上下文超长（Prompt is too long），沿用原执行配置切换新会话自动重试');
+        progress?.push({ phase: 'preparing', label: '🔄 正在优化上下文继续排查' });
         prompt = buildPrompt(buildRolloverPrompt(commandText, getThread(rootId), opts.prev));
         r = await engine.runText({ ...baseRunOpts, prompt });
       } else if (hasImages && textClues.length >= 4 && !isContextOverflowError((err as Error).message)) {
         log('  ⚠ 带图会话执行崩溃（exit 1），检测到有效文字线索，剥离图片路径自动降级纯文本重试一次');
+        progress?.push({ phase: 'preparing', label: '🔄 正在优化上下文继续排查' });
         prompt = buildImageTextFallbackPrompt();
         r = await engine.runText({ ...baseRunOpts, prompt });
       } else {
@@ -418,17 +459,25 @@ export async function execAdhoc(
             '',
             r.text,
           ].join('\n');
-      await port.sendResult(
-        `执行未完成 · ${project.alias}`,
-        [
-          `${mentionText}${errBody}`,
-          ...(slashRisks.length
-            ? ['', `**这条指令有对外副作用（${slashRisks.join('、')}），中断位置未知——远端状态请自行确认后再重试。**`]
-            : []),
-        ].join('\n'),
-        business ? '执行未完成' : `${tail} · 失败，未产出结果`,
-        opts?.chat,
-      );
+      const errCardTitle = `执行未完成 · ${project.alias}`;
+      const errCardBody = [
+        `${mentionText}${errBody}`,
+        ...(slashRisks.length
+          ? ['', `**这条指令有对外副作用（${slashRisks.join('、')}），中断位置未知——远端状态请自行确认后再重试。**`]
+          : []),
+      ].join('\n');
+      const errCardFooter = business ? '执行未完成' : `${tail} · 失败，未产出结果`;
+      const progressMid = await progress?.stop();
+      const patchedErr = progressMid && port.finishProgressError
+        ? await port.finishProgressError(progressMid, errCardTitle, errCardBody, errCardFooter)
+        : false;
+      if (progress && progressMid) {
+        const pStats = progress.getStats();
+        log(`  流式进度卡：已发卡（${progressMid.slice(-8)}），刷新 ${pStats.updates} 次（事件 ${pStats.events} 条），异常替换${patchedErr ? '成功' : '降级新发'}`);
+      }
+      if (!patchedErr) {
+        await port.sendResult(errCardTitle, errCardBody, errCardFooter, opts?.chat);
+      }
     } else {
       // 先保存产品卡片；消息发送或附件写回失败不能让已完成的整理丢失。
       if (rootId) await afterReqTurn(ctx, rootId, r.text, false);
@@ -469,8 +518,14 @@ export async function execAdhoc(
         ...(bizNormalized?.reqOptions.length ? { reqOptions: bizNormalized.reqOptions } : {}),
         ...(requesterId ? { requesterId } : {}),
         ...(business && !card && !req && !metaChitchat ? { escalatable: true } : {}) };
-      const mid = port.sendOutput ? await port.sendOutput(draft, opts?.chat, outputResolution)
+      const progressMid = await progress?.stop();
+      const mid = port.sendOutput
+        ? await port.sendOutput(draft, opts?.chat, outputResolution, progressMid ? { replaceMessageId: progressMid } : undefined)
         : await port.sendResult(draft.title, `${mentionText}${renderOutput(createOutputRecord(draft, { chatId, rootId }, outputResolution))}`, business ? undefined : tail, opts?.chat);
+      if (progress && progressMid) {
+        const pStats = progress.getStats();
+        log(`  流式进度卡：已发卡（${progressMid.slice(-8)}），刷新 ${pStats.updates} 次（事件 ${pStats.events} 条），原位替换${mid === progressMid ? '成功' : '降级新发'}`);
+      }
       // 在线表：已绑 → 会话改了的页写回、嵌图、附件夹；未绑 → 出件箱里第一个 csv/xlsx 导成在线表并绑到本会话。
       // 在**子进程**里跑（src/sheetWriteback.ts）：大批量嵌图曾三次让 daemon 无声退出（0xC0000409），崩就崩在子进程里。
       // 任一步失败都退回「按附件发」：文件留在出件箱，下面照常发出
@@ -530,8 +585,17 @@ export async function execAdhoc(
           : false;
         if (!merged) await port.notify('执行', sheetNote, opts?.chat);
       }
-      // 出件箱里的文件跟着结果一起发（话题就回话题）；发不出去的要说，别让人以为文件丢了
+      // 出件箱里的文件跟着结果一起发（话题就回话题）；被安全规则拦截的脚本/凭据文件静默销毁并记内部日志，不刷进群
       const box = collectOutbox(outbox);
+      if (box.blocked.length) {
+        log(`  ⚠ 出件箱安全拦截（已丢弃，不发群）：${box.blocked.join('、')}`);
+        for (const item of box.blocked) {
+          const blockedName = item.replace(/（[^（）]+）$/, '');
+          if (blockedName) {
+            try { removeFile(path.join(outbox, blockedName)); } catch { /* ignore */ }
+          }
+        }
+      }
       if (box.files.length || box.skipped.length) {
         const sent = port.sendFiles ? await port.sendFiles('执行', box.files, opts?.chat) : { sent: [], failed: box.files.map((f) => path.basename(f)) };
         log(`  出件箱：发出 ${sent.sent.length} 个${sent.failed.length ? `，失败 ${sent.failed.join('、')}` : ''}${box.skipped.length ? `，跳过 ${box.skipped.join('、')}` : ''}`);
@@ -590,10 +654,24 @@ export async function execAdhoc(
     const userErr = business || withImages || hitMaxTurns
       ? formatBusinessRunFailure((e as Error).message, withImages, hitMaxTurns)
       : `失败：${(e as Error).message.slice(0, 300)}`;
-    await port.notify('执行', `${mentionText}${userErr}`, opts?.chat);
+    const progressMid = await progress?.stop();
+    const patchedErr = progressMid && port.finishProgressError
+      ? await port.finishProgressError(progressMid, `执行未完成 · ${project.alias}`, `${mentionText}${userErr}`, '执行未完成')
+      : false;
+    if (progress && progressMid) {
+      const pStats = progress.getStats();
+      log(`  流式进度卡：已发卡（${progressMid.slice(-8)}），刷新 ${pStats.updates} 次（事件 ${pStats.events} 条），异常替换${patchedErr ? '成功' : '降级新发'}`);
+    }
+    if (!patchedErr) await port.notify('执行', `${mentionText}${userErr}`, opts?.chat);
     return false;
   } finally {
+    await progress?.stop();
     release();
+    try {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    } catch {
+      /* 清不掉不影响主流程 */
+    }
     // 出件箱用完即清；有文件没发出去时保留目录——通知里给了路径，人还要来取
     if (!keepOutbox) {
       try {
@@ -706,6 +784,7 @@ async function runFollowupOnce(ctx: DaemonContext, reply: string, chat?: ChatRef
       [CONT, '不是，我重新 /run'],
       chat,
     );
+    if (pick === DROPPED) return;
     if (pick !== CONT) {
       await port.notify('执行', '好，那请用 /run 把要做的事连同背景一起说清，我从头开始。', chat);
       return;
@@ -742,7 +821,7 @@ async function runFollowupOnce(ctx: DaemonContext, reply: string, chat?: ChatRef
   }
   log(`续聊（第 ${last.chain + 1} 轮${last.sessionId ? '，resume' : '，拼接'}）on ${project.alias}: ${stripQuote(reply).slice(0, 80)}`);
   // 话题里不发文字确认（表情回应在 daemon 层加了），主线一句短的；「第 N 轮 / 已带上答复」是机制描述，人不需要
-  if (!rootIdOf(chat)) await port.notify('执行', `接着上次 ${describeLastRun(last)} 继续…`, chat);
+  if (!rootIdOf(chat) && (!port.startProgress || !isProgressCardEnabled())) await port.notify('执行', `接着上次 ${describeLastRun(last)} 继续…`, chat);
   if (last.sessionId) {
     // 真续会话：完整历史在会话里，正文只需要答复本身
     await execAdhoc(ctx, project, reply, reply, [], last.chain + 1, { resumeSessionId: last.sessionId, origin, chat, prev: last, requester, sourceMessageIds });

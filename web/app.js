@@ -74,7 +74,7 @@
   const put = (p, b) => api(p, { method: 'PUT', body: JSON.stringify(b || {}) });
 
   const stateClass = { 在跑: 'good', 挂起: 'bad', 闭环: 'info', 等人工: 'warn', 已暂停: '' };
-  const reqClass = { 梳理中: 'info', 待确认: 'warn', 待排期: 'warn', 已排期: 'good', 已转工单: 'good', 已交付: 'info', 重复: '', 搁置: '', 不做: '' };
+  const reqClass = { 梳理中: 'info', 待确认: 'warn', 待排期: 'warn', 开发中: 'good', 已排期: 'good', 已转工单: 'good', 已交付: 'info', 重复: '', 搁置: '', 不做: '' };
   const pill = (s, cls) => `<span class="pill ${cls || ''}">${esc(s)}</span>`;
 
   // ---------- 总览 ----------
@@ -240,25 +240,71 @@
   }
 
   // ---------- 需求 ----------
+  const reqStates = ['梳理中', '待确认', '待排期', '开发中', '已排期', '已转工单', '已交付', '重复', '搁置', '不做'];
+  function formatPersonName(id, byId) {
+    if (!id) return '';
+    const hit = byId.get(id);
+    if (hit?.name) return hit.name;
+    return id.startsWith('ou_') && id.length > 14 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id;
+  }
+
   async function reqs() {
-    const list = await api('/api/reqs');
-    main.innerHTML = `<div class="head"><h1>需求池</h1><span class="aside">共 ${list.length} 条</span></div>` + (list.length ? `<div class="wrap"><table><thead><tr><th>需求</th><th>项目</th><th>标题</th><th>状态</th><th>拆分</th><th>工单</th><th>更新</th></tr></thead><tbody>
-      ${list.slice().reverse().map((r) => `<tr><td><a href="#/reqs/${esc(r.id)}">${esc(r.id)}</a></td><td>${esc(r.project)}</td><td>${esc(r.title)}${r.card ? `<div class="muted small">${esc(r.card.expected)}</div>` : ''}</td><td>${pill(r.status, reqClass[r.status])}<div class="muted small">${esc(r.processing || '')}</div></td>
-        <td>${r.splits?.length || ''}</td><td>${(r.tickets || []).map((t) => `<a href="#/tickets/${esc(t)}">${esc(t)}</a>`).join(' ')}</td><td class="muted">${fmtAgo(Date.now() - Date.parse(r.updatedAt))}</td></tr>`).join('')}
-      </tbody></table></div>` : `<div class="card" style="max-width:60rem">
-        <h3>还没有需求</h3>
-        <p>在群里说「我想提个需求…」或发 <code>/req 一句话</code>，机器人会在话题里和你梳理清楚，产出《需求说明》。</p>
-        <p class="muted small">流转：梳理中 → 待确认（提出人确认说明）→ 待排期（负责人排期）→ 已排期 → 已转工单 → 已交付；也可能被标为重复、搁置或不做。</p>
-      </div>`);
+    const [list, people, projects] = await Promise.all([
+      api('/api/reqs'),
+      api('/api/people').catch(() => ({ people: [] })),
+      api('/api/projects').catch(() => ({ projects: [] })),
+    ]);
+    const byId = new Map((people.people || []).map((p) => [p.openId, p]));
+    if (!list.length) {
+      main.innerHTML = `<div class="head"><h1>需求池</h1><span class="aside">共 0 条</span></div>
+        <div class="card" style="max-width:60rem">
+          <h3>还没有需求</h3>
+          <p>在群里说「我想提个需求…」或发 <code>/req 一句话</code>，机器人会在话题里和你梳理清楚，产出《需求说明》。</p>
+          <p class="muted small">流转：梳理中 → 待确认（提出人确认说明）→ 待排期（负责人排期）→ 已排期 → 已转工单 → 已交付；也可能被标为重复、搁置或不做。</p>
+        </div>`;
+      return;
+    }
+    const assignees = [...new Set(list.map((r) => r.assignee).filter(Boolean))];
+    main.innerHTML = `<div class="head"><h1>需求池</h1><span class="aside">共 ${list.length} 条</span></div>
+      <div class="row">
+        <label>项目 <select id="reqProject"><option value="">全部</option>${(projects.projects || []).map((p) => `<option>${esc(p.alias)}</option>`).join('')}</select></label>
+        <label>状态 <select id="reqState"><option value="">全部</option>${reqStates.map((s) => `<option>${esc(s)}</option>`).join('')}</select></label>
+        <label>处理人 <select id="reqAssignee"><option value="">全部</option><option value="__none">未分配</option>${assignees.map((a) => `<option value="${esc(a)}">${esc(formatPersonName(a, byId))}</option>`).join('')}</select></label>
+      </div>
+      <div id="reqRows"></div>`;
+    const draw = () => {
+      const pVal = $('#reqProject').value;
+      const sVal = $('#reqState').value;
+      const aVal = $('#reqAssignee').value;
+      const filtered = list.slice().reverse().filter((r) =>
+        (!pVal || r.project === pVal) &&
+        (!sVal || r.status === sVal) &&
+        (!aVal || (aVal === '__none' ? !r.assignee : r.assignee === aVal)),
+      );
+      $('#reqRows').innerHTML = `<div class="wrap"><table><thead><tr><th>需求</th><th>项目</th><th>标题</th><th>状态</th><th>提出人</th><th>处理人</th><th>拆分</th><th>工单</th><th>更新</th></tr></thead><tbody>
+        ${filtered.map((r) => `<tr><td><a href="#/reqs/${esc(r.id)}">${esc(r.id)}</a></td><td>${esc(r.project)}</td><td>${esc(r.title)}${r.card ? `<div class="muted small">${esc(r.card.expected)}</div>` : ''}</td><td>${pill(r.status, reqClass[r.status])}<div class="muted small">${esc(r.processing || '')}</div></td>
+          <td title="${esc(r.requester || '')}">${r.requester ? esc(formatPersonName(r.requester, byId)) : '<span class="muted">—</span>'}</td>
+          <td title="${esc(r.assignee || '')}">${r.assignee ? esc(formatPersonName(r.assignee, byId)) : pill('未分配', 'warn')}</td>
+          <td>${r.splits?.length || ''}</td><td>${(r.tickets || []).map((t) => `<a href="#/tickets/${esc(t)}">${esc(t)}</a>`).join(' ')}</td><td class="muted">${fmtAgo(Date.now() - Date.parse(r.updatedAt))}</td></tr>`).join('')}
+        </tbody></table></div>`;
+    };
+    ['reqProject', 'reqState', 'reqAssignee'].forEach((id) => { $('#' + id).onchange = draw; });
+    draw();
   }
 
   async function req(id) {
-    const r = await api(`/api/reqs/${encodeURIComponent(id)}`);
+    const [r, people] = await Promise.all([
+      api(`/api/reqs/${encodeURIComponent(id)}`),
+      api('/api/people').catch(() => ({ people: [] })),
+    ]);
+    const byId = new Map((people.people || []).map((p) => [p.openId, p]));
+    const personOptionLabel = (p) => `${p.name || '（未知姓名）'}${p.messages ? ` · 最近 @机器人 ${p.messages} 次` : ''}`;
     main.innerHTML = `
       <div class="head"><h1>${esc(r.id)} ${pill(r.status, reqClass[r.status])}</h1><a class="aside" href="#/reqs">← 需求池</a></div>
       <p class="lead">${esc(r.title)}</p>
       <p class="muted">${esc(r.processing || '历史需求')} · ${r.confirmedRevision && r.confirmedRevision === r.revision ? `第 ${r.revision} 版已确认` : `系统提炼 · 第 ${r.revision || 0} 版未确认`}</p>
       ${r.processingError ? `<div class="notice">${esc(r.processingError)}</div>` : ''}
+      <datalist id="reqPeopleList">${(people.people || []).map((p) => `<option value="${esc(p.openId)}">${esc(personOptionLabel(p))}</option>`).join('')}</datalist>
       <div class="split">
         <div class="stack">
           <section class="sec"><h2>需求说明</h2>
@@ -276,10 +322,45 @@
             <div class="tile"><div class="k">关联工单</div><div class="v">${r.tickets.length}</div><div class="s">${r.tickets.map((t) => `<a href="#/tickets/${esc(t)}">${esc(t)}</a>`).join(' ')}${r.delivered?.length ? ` · 已交付 ${r.delivered.length}` : ''}</div></div>
             <div class="tile"><div class="k">创建</div><div class="v" style="font-size:1rem">${fmtTs(r.createdAt)}</div><div class="s">更新 ${fmtTs(r.updatedAt)}${r.scheduledAt ? ` · 排期 ${fmtTs(r.scheduledAt)}` : ''}</div></div>
           </div>
+          <section class="sec"><h2>归属与交付闭环</h2>
+            <form id="reqAssignForm" class="card stack">
+              <div><span class="muted small">提出人：</span><b>${esc(formatPersonName(r.requester, byId) || '—')}</b>${r.requester ? ` <span class="muted small mono">(${esc(r.requester)})</span>` : ''}</div>
+              ${r.verificationStatus ? `<div class="small">回访验收：${pill(r.verificationStatus, r.verificationStatus === '已验收' ? 'good' : 'warn')}</div>` : ''}
+              <label>状态
+                <select name="status">${reqStates.map((s) => `<option value="${esc(s)}"${r.status === s ? ' selected' : ''}>${esc(s)}</option>`).join('')}</select>
+              </label>
+              <label>处理人${r.assignee && (byId.get(r.assignee)?.name || r.assigneeName) ? ` <span class="muted small">当前：${esc(byId.get(r.assignee)?.name || r.assigneeName)}</span>` : ''}
+                <input name="assignee" class="mono" value="${esc(r.assignee || '')}" list="reqPeopleList" autocomplete="off" placeholder="选群成员或输入 ou_…（留空保存即清空）">
+              </label>
+              <label>交付说明（状态改为「已交付」时自动回推到原飞书话题 @提出人）
+                <textarea name="deliveryNote" rows="3" placeholder="写明上线效果、页面位置或操作方法；也可直接在飞书多维表格改状态填说明">${esc(r.deliveryNote || '')}</textarea>
+              </label>
+              <div class="row"><button class="primary small">保存并同步多维表格</button></div>
+            </form>
+          </section>
           ${r.splits?.length ? `<section class="sec"><h2>建议拆分（${r.splits.length}）</h2><div class="card"><ol style="margin:0;padding-left:1.2rem">${r.splits.map((s) => `<li>${esc(s)}</li>`).join('')}</ol></div></section>` : ''}
-          <p class="muted small mono" style="overflow-wrap:anywhere">提出人 ${esc(r.requester)}<br>群 ${esc(r.chatId)}<br>话题 ${esc(r.rootId)}</p>
+          <p class="muted small mono" style="overflow-wrap:anywhere">群 ${esc(r.chatId)}<br>话题 ${esc(r.rootId)}</p>
         </aside>
       </div>`;
+    $('#reqAssignForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.currentTarget);
+      const btn = e.currentTarget.querySelector('button');
+      btn.disabled = true;
+      try {
+        await put(`/api/reqs/${encodeURIComponent(id)}`, {
+          status: String(fd.get('status') ?? r.status),
+          assignee: String(fd.get('assignee') ?? '').trim(),
+          deliveryNote: String(fd.get('deliveryNote') ?? '').trim(),
+        });
+        toast('已保存并同步多维表格（若标为已交付，daemon 将自动在原话题通知提出人）');
+        await req(id);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    };
   }
 
   // ---------- 文档 ----------
@@ -807,6 +888,22 @@
         </div>`;
       }
 
+      if (m.kind === 'progress') {
+        return `<div class="pg-row bot" data-msg-id="${esc(m.id)}">
+          <div class="pg-feishu-card blue pg-progress-card">
+            <div class="pg-card-head">
+              <span><span class="pg-pulse"></span>${esc(m.title || '正在分析…')}</span>
+              <span class="small">${esc(ts)}</span>
+            </div>
+            <div class="pg-card-body">
+              ${threadChip ? `<div style="margin-bottom:.4rem">${threadChip}</div>` : ''}
+              <div class="pg-md">${outputMarkdown(m.text || '')}</div>
+              ${m.footer ? `<div class="pg-note">${esc(m.footer)}</div>` : ''}
+            </div>
+          </div>
+        </div>`;
+      }
+
       if (m.kind === 'notice') {
         return `<div class="pg-row bot" data-msg-id="${esc(m.id)}">
           <div class="pg-notice">
@@ -956,6 +1053,7 @@
 
       const feed = $('#pgFeed');
       const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
+      const hasProgressCard = (state.messages || []).some((m) => m.kind === 'progress');
       if (!state.messages?.length) {
         feed.innerHTML = `<div class="pg-empty muted">
           <p style="font-size:1.05rem;color:var(--text);margin-bottom:.4rem">👋 欢迎体验 Pipeline Orchestrator 本地试聊沙箱</p>
@@ -967,7 +1065,7 @@
         </div>`;
       } else {
         feed.innerHTML = state.messages.map(renderMessage).join('') +
-          (state.busy ? `<div class="pg-busy"><span class="dot warn"></span>Agent 正在本地工作区只读排查与生成结构化卡片…</div>` : '');
+          (state.busy && !hasProgressCard ? `<div class="pg-busy"><span class="dot warn"></span>Agent 正在本地工作区只读排查与生成结构化卡片…</div>` : '');
       }
       if (scrollToBottom || nearBottom) {
         feed.scrollTop = feed.scrollHeight;

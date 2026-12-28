@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { Ajv } from 'ajv';
 import { isDeepStrictEqual } from 'node:util';
 import { DEFAULT_OPENCODE_MODEL } from './configuration.js';
+import { parseOpenCodeProgressLine } from '../progress.js';
 
 export interface OpenCodeEvent {
   type: string;
@@ -136,7 +137,20 @@ async function execute(opts: TextRunOpts, structuredSchema?: unknown): Promise<{
     ...(opts.model && opts.model !== '@cli-default' ? ['--model', opts.model] : []),
     ...(opts.resumeSessionId ? ['--session', opts.resumeSessionId] : [])];
   const prompt = opts.tools.split(',').some(t => t === 'Agent' || t === 'Task') ? `${opts.prompt}\n如果本次任务要求独立子代理，唯一获准的原生子代理 ID 是 ${worker}；调用 subagent 时将 agent 参数设为这个完整 ID，并等待真实结果，不要使用未配置的代理或猜测会话 ID。仅返回 JSON 等不要求子代理的任务无需派发。` : opts.prompt;
-  const result = await runProcess(process.env.PIPELINE_OPENCODE_BIN || 'opencode', args, { cwd: opts.cwd, timeoutMs: opts.timeoutMs ?? 3 * 60 * 60 * 1000, env, stdin: prompt });
+  const result = await runProcess(process.env.PIPELINE_OPENCODE_BIN || 'opencode', args, {
+    cwd: opts.cwd,
+    timeoutMs: opts.timeoutMs ?? 3 * 60 * 60 * 1000,
+    env,
+    stdin: prompt,
+    ...(opts.onProgress
+      ? {
+          onStdoutLine: (line) => {
+            const ev = parseOpenCodeProgressLine(line);
+            if (ev) opts.onProgress?.(ev);
+          },
+        }
+      : {}),
+  });
   return { summary: await verifiedOpenCodeResult(result, { command: process.env.PIPELINE_OPENCODE_BIN || 'opencode', cwd: opts.cwd, env, native: opts.constraintMode === 'native' }), stdout: result.stdout };
 }
 export const opencodeEngine: Engine = {

@@ -17,7 +17,7 @@ export type CommandOf<K extends Command['kind']> = Extract<Command, { kind: K }>
 export type DaemonPort = Pick<
   FeishuPort,
   'notify' | 'chooseOption' | 'confirmGate' | 'confirmCommand' | 'sendDashboard' | 'sendStatus' | 'sendResult' | 'pendingLabels'
-> & { sendBugCard?: FeishuPort['sendBugCard']; sendOutput?: FeishuPort['sendOutput']; showOutput?: FeishuPort['showOutput']; updateOutputSheet?: FeishuPort['updateOutputSheet']; refreshOutputCard?: FeishuPort['refreshOutputCard']; sendFiles?: FeishuPort['sendFiles']; sheets?: FeishuPort['sheets']; openThread?: FeishuPort['openThread']; dropPending?: FeishuPort['dropPending'] };
+> & { sendBugCard?: FeishuPort['sendBugCard']; sendReqDeliveryCard?: FeishuPort['sendReqDeliveryCard']; sendOutput?: FeishuPort['sendOutput']; showOutput?: FeishuPort['showOutput']; updateOutputSheet?: FeishuPort['updateOutputSheet']; refreshOutputCard?: FeishuPort['refreshOutputCard']; startProgress?: FeishuPort['startProgress']; updateProgress?: FeishuPort['updateProgress']; finishProgressError?: FeishuPort['finishProgressError']; sendFiles?: FeishuPort['sendFiles']; sheets?: FeishuPort['sheets']; openThread?: FeishuPort['openThread']; dropPending?: FeishuPort['dropPending'] };
 
 /** 单次执行的轻量台账条目：不建工单，但成本要看得见 */
 export interface AdhocEntry {

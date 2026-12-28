@@ -247,6 +247,9 @@ body.login form { background: var(--surface); border: 1px solid var(--line); bor
 .pg-csv { margin-top: .75rem; padding: .6rem .75rem; background: var(--surface-2); border-radius: 6px; font-size: .88rem; }
 .pg-csv summary { cursor: pointer; }
 .pg-busy { font-size: .88rem; color: var(--muted); padding: .35rem .2rem; }
+.pg-pulse { display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; background: var(--info); margin-right: .45rem; vertical-align: .08em; animation: pg-pulse-anim 1.2s ease-in-out infinite; }
+@keyframes pg-pulse-anim { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.8); } }
+.pg-progress-card .pg-md { color: var(--text); }
 .pg-composer { padding: .75rem .95rem; display: flex; flex-direction: column; gap: .55rem; }
 .pg-ctx { background: var(--surface-2); border-radius: 4px; padding: .35rem .65rem; }
 .pg-input-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .75rem; align-items: end; }

@@ -10,6 +10,7 @@ import type { Envelope, Stage, StageResult } from '../types.js';
 import { codexE2eArgs, e2eBriefLine, e2eEnabledFor } from './e2e.js';
 import type { Engine, TextResult } from './types.js';
 import { runProcess } from './process.js';
+import { parseCodexProgressLine, type ProgressEvent } from '../progress.js';
 
 /**
  * Codex CLI 引擎（`codex exec`，非交互）。与 claude 引擎的差异都收在这里：
@@ -202,6 +203,7 @@ interface ExecOpts {
   timeoutMs: number;
   /** 追加的 codex 参数（浏览器 e2e 的 MCP 声明与自动审批） */
   extraArgs?: string[];
+  onProgress?: (event: ProgressEvent) => void;
 }
 
 interface ExecOutcome {
@@ -263,7 +265,20 @@ async function execCodex(o: ExecOpts): Promise<ExecOutcome> {
     const env = codexEnvironment();
     // Authentication/configuration remain native; a new CLI must not inherit the
     // hosting Codex agent's thread identity and accidentally join its agent tree.
-    const result = await runProcess(cmd, [...prefix, ...args], { cwd: o.cwd, stdin: o.prompt, timeoutMs: o.timeoutMs, env });
+    const result = await runProcess(cmd, [...prefix, ...args], {
+      cwd: o.cwd,
+      stdin: o.prompt,
+      timeoutMs: o.timeoutMs,
+      env,
+      ...(o.onProgress
+        ? {
+            onStdoutLine: (line) => {
+              const ev = parseCodexProgressLine(line);
+              if (ev) o.onProgress?.(ev);
+            },
+          }
+        : {}),
+    });
     const lastMessage = fs.existsSync(lastFile) ? fs.readFileSync(lastFile, 'utf8') : '';
     return { summary: summarizeCodexEvents(result.stdout), lastMessage, exitCode: result.code, stderr: result.stderr, stdout: result.stdout };
   } finally {
@@ -378,6 +393,7 @@ export const codexEngine: Engine = {
       windowsSandbox: opts.windowsSandbox,
       resumeSessionId: opts.resumeSessionId,
       timeoutMs: opts.timeoutMs ?? 60 * 60 * 1000,
+      onProgress: opts.onProgress,
     });
     if (opts.resumeSessionId && r.summary.errorMessage && !r.summary.sessionId) {
       // 原生续聊失败保持显式错误，调用方不得自动新建会话替代。

@@ -1,9 +1,19 @@
+import { BitableBoard } from '../bitable/client.js';
+import { projectReq } from '../bitable/reqSync.js';
+import { REQ_STATUS_OPTIONS } from '../bitable/schema.js';
 import { fetchGlossaryBrief } from '../bitable/sync.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PLUGIN_DIR } from '../config.js';
-import { projectReq } from '../bitable/reqSync.js';
 import { isClosure, listTickets, readEvents, type PipelineEvent } from '../events.js';
+import {
+  formatReqDeliveryBody,
+  isFeishuUserOpenId,
+  reqDeliveryCard,
+  reqDeliveryResolvedCard,
+  type CardAction,
+  type ReqDeliveryCardInput,
+} from '../feishu/card.js';
 import { DROPPED } from '../feishu/port.js';
 import { cleanDisplayTitle, sanitizeUserDisplayText } from '../followup.js';
 import { type ChatRef, chatIdOf, rootIdOf } from '../ports.js';
@@ -21,6 +31,8 @@ import {
   queuedFor,
   readReq,
   remainingSplits,
+  REQ_RE,
+  type ReqStatus,
   type Requirement,
   roundNudge,
   saveReq,
@@ -89,7 +101,14 @@ export async function startReq(ctx: DaemonContext, text: string, sender: string,
     return;
   }
   // 话题里开需求：就用这个话题，已有的会话接着用（前面聊的都算访谈材料）；主线开需求：发一条根消息，访谈进它的话题
-  let r = createReq({ project: project.alias, requester: sender, chatId, rootId: rootId ?? '', raw: sanitizeUserDisplayText(text) });
+  let r = createReq({
+    project: project.alias,
+    requester: sender,
+    ...(project.owner ? { assignee: project.owner } : {}),
+    chatId,
+    rootId: rootId ?? '',
+    raw: sanitizeUserDisplayText(text),
+  });
   if (!rootId) {
     const root = await port.openThread?.(chatId, `📝 ${r.id} 需求梳理：${cleanDisplayTitle(text, 100)}\n（我会在这条消息的话题里跟你把需求聊清楚；聊完你确认、负责人排期后自动建工单）`);
     if (!root) {
@@ -212,11 +231,12 @@ function ownerOf(ctx: DaemonContext, r: Requirement): string | undefined {
 }
 
 export const SCHEDULE = '排期';
+export const SCHEDULE_TICKET = '自动建单开发';
 export const SHELVE = '搁置';
 export const DECLINE = '不做';
 const MERGE = (id: string) => `并入 ${id}`;
 
-/** 负责人排期（只认负责人；项目没配负责人时谁都可以，卡上写明） */
+/** 负责人排期（默认走外部开发进「开发中」，不自动起内部 AI 工单；也可显式选「自动建单开发」） */
 export async function scheduleLoop(ctx: DaemonContext, id: string, opts: { announce?: boolean } = {}): Promise<void> {
   const r0 = readReq(id);
   if (!r0 || r0.status !== '待排期') return;
@@ -224,6 +244,7 @@ export async function scheduleLoop(ctx: DaemonContext, id: string, opts: { annou
   const dups = r0.dupOf && readReq(r0.dupOf) && OPEN_STATUSES.includes(readReq(r0.dupOf)!.status) ? [r0.dupOf] : [];
   // 决策在话题里做，主线指一句路并 @ 负责人——负责人不一定跟过这个话题。重启恢复时不再指路：每次部署都 @ 一遍就是刷屏
   if (opts.announce !== false) await ctx.port.notify('需求', `${owner ? at(owner) : ''} ${id}「${r0.title}」提出人已确认，等排期（卡在 ${id} 的话题里）`, r0.chatId);
+  let scheduledBy: string | undefined;
   const pick = await ctx.port.chooseOption(
     id,
     [
@@ -232,31 +253,49 @@ export async function scheduleLoop(ctx: DaemonContext, id: string, opts: { annou
       `建议拆成：\n${splitLines(r0)}`,
       ...(dups.length ? ['', `⚠ 可能和 ${dups[0]} 重复，见需求说明的「疑似重复」`] : []),
       '',
-      `排期 = 按拆分自动建工单（${r0.project} 同时在制最多 ${WIP_LIMIT} 张，满了就排队，有单闭环自动顶上）`,
+      `• **${SCHEDULE}** = 进入「开发中」（默认在外部执行开发，上线后在多维表格「需求池」把状态改为「已交付」即自动通知提出人）`,
+      `• **${SCHEDULE_TICKET}** = 按拆分在本系统自动建 AI 工单（${r0.project} 同时在制最多 ${WIP_LIMIT} 张）`,
     ].join('\n'),
-    [SCHEDULE, SHELVE, DECLINE, ...dups.map(MERGE)],
+    [SCHEDULE, SCHEDULE_TICKET, SHELVE, DECLINE, ...dups.map(MERGE)],
     undefined,
-    { allowed: owner ? [owner] : undefined },
+    {
+      allowed: owner ? [owner] : undefined,
+      onActor: (actor) => { scheduledBy = actor; },
+    },
   );
   if (pick === DROPPED) return;
   const r = readReq(id);
   if (!r || r.status !== '待排期') return;
+  const claimedAssignee = r.assignee?.trim()
+    ? r.assignee
+    : (scheduledBy && scheduledBy !== 'unknown' ? scheduledBy : owner);
+  const withAssignee = claimedAssignee !== undefined ? { assignee: claimedAssignee } : {};
   if (pick === SCHEDULE) {
-    save(ctx, { ...r, status: '已排期', scheduledAt: new Date().toISOString() });
-    ctx.log(`${id} 已排期`);
+    save(ctx, { ...r, ...withAssignee, status: '开发中', scheduledAt: new Date().toISOString() });
+    ctx.log(`${id} 已排期进入开发中（外部执行）`);
+    const who = claimedAssignee && isFeishuUserOpenId(claimedAssignee) ? `（处理人：${at(claimedAssignee)}）` : '';
+    await ctx.port.notify(
+      id,
+      `${at(r.requester)} ${id} 已纳入排期并进入「开发中」${who}。开发完成后在多维表格将状态改为「已交付」，我会自动在这里通知你验收。`,
+    );
+    return;
+  }
+  if (pick === SCHEDULE_TICKET) {
+    save(ctx, { ...r, ...withAssignee, status: '已排期', scheduledAt: new Date().toISOString() });
+    ctx.log(`${id} 已排期（自动建单开发）`);
     await pumpQueue(ctx, r.project);
     return;
   }
   if (pick.startsWith('并入 ')) {
     const target = pick.slice(3);
-    save(ctx, { ...r, status: '重复', dupOf: target });
+    save(ctx, { ...r, ...withAssignee, status: '重复', dupOf: target });
     const t = readReq(target);
     if (t) await ctx.port.notify(target, `${id} 被负责人并入这条需求。它的原话：\n> ${r.raw.slice(0, 300)}`);
     await ctx.port.notify(id, `${at(r.requester)} 负责人把 ${id} 并入了 ${target}，后续进度看 ${target}。`);
     return;
   }
   const status = pick === SHELVE ? '搁置' : '不做';
-  save(ctx, { ...r, status, note: `负责人选择${status}` });
+  save(ctx, { ...r, ...withAssignee, status, note: `负责人选择${status}` });
   ctx.log(`${id} 负责人选择${status}`);
   await ctx.port.notify(id, `${at(r.requester)} 负责人把 ${id} 标为「${status}」。需要重新讨论可以在这里 @我，或直接找负责人。`);
 }
@@ -328,7 +367,12 @@ export async function onTicketClosed(ctx: DaemonContext, ticket: string): Promis
     const delivered = [...(r.delivered ?? []), ticket];
     const total = r.splits?.length || 1;
     const all = delivered.length >= total && r.tickets.length >= total;
-    save(ctx, { ...r, delivered, ...(all ? { status: '已交付' as const } : {}) });
+    const nowIso = new Date().toISOString();
+    save(ctx, {
+      ...r,
+      delivered,
+      ...(all ? { status: '已交付' as const, deliveredAt: nowIso, deliveryNotifiedAt: nowIso } : {}),
+    });
     await ctx.port.notify(r.id, `${at(r.requester)} ${r.id} 的 ${ticket} 已交付（${delivered.length}/${total}）${all ? '，这条需求全部完成 🎉' : ''}`);
     ctx.log(`${r.id} 的 ${ticket} 已交付（${delivered.length}/${total}）`);
   }
@@ -372,8 +416,258 @@ export function remindStale(ctx: DaemonContext, now = Date.now()): string[] {
   return hit;
 }
 
+// ── 外部执行闭环：多维表格反向同步 & 交付回访卡 ─────────────────
+
+export const BITABLE_REQ_POLL_MS = 60_000;
+export const DELIVERY_NOTE_GRACE_MS = 60_000;
+
+function deliveryCardInputOf(r: Requirement): ReqDeliveryCardInput {
+  return {
+    id: r.id,
+    title: r.title,
+    requester: r.requester,
+    assignee: r.assignee,
+    assigneeName: r.assigneeName,
+    deliveryNote: r.deliveryNote,
+    expected: r.card?.expected,
+    acceptance: r.card?.acceptance,
+  };
+}
+
+async function notifyReqDelivered(ctx: DaemonContext, r: Requirement, now = Date.now()): Promise<Requirement> {
+  const input = deliveryCardInputOf(r);
+  const target = threadOf(r);
+  if (ctx.port.sendReqDeliveryCard) {
+    await ctx.port.sendReqDeliveryCard(reqDeliveryCard(input), target);
+  } else {
+    const mention = isFeishuUserOpenId(r.requester) ? `${at(r.requester)} ` : '';
+    const detail = r.deliveryNote?.trim() || r.card?.expected?.trim() || '';
+    await ctx.port.notify(
+      r.id,
+      `${mention}🎉 你提出的需求 **${r.id}「${r.title}」** 已完成开发并交付！${detail ? `\n\n${detail}` : ''}`,
+      target,
+    );
+  }
+  const nowIso = new Date(now).toISOString();
+  const next = saveReq(
+    {
+      ...r,
+      deliveredAt: r.deliveredAt ?? nowIso,
+      deliveryNotifiedAt: nowIso,
+      deliveryPendingSince: undefined,
+    },
+    now,
+  );
+  ctx.log(`${r.id} 已向原话题提出人发送交付闭环通知`);
+  return next;
+}
+
+let syncingBitable = false;
+
+/**
+ * 从飞书多维表格「需求池」反向增量同步人工修改的状态、处理人与交付说明；
+ * 当检测到状态变为「已交付」（且尚未通知）时，自动回到原需求话题 @提出人 发送交付验收卡片。
+ */
+export async function syncReqsFromBitable(
+  ctx: DaemonContext,
+  opts?: { board?: BitableBoard | null; now?: number; deliveryGraceMs?: number },
+): Promise<{ synced: string[]; notified: string[] }> {
+  if (syncingBitable) return { synced: [], notified: [] };
+  syncingBitable = true;
+  const synced: string[] = [];
+  const notified: string[] = [];
+  const now = opts?.now ?? Date.now();
+  const graceMs = opts?.deliveryGraceMs ?? DELIVERY_NOTE_GRACE_MS;
+  try {
+    const board = opts?.board !== undefined ? opts.board : BitableBoard.fromEnv();
+    const remoteRows = board ? await board.listReqRows() : [];
+    const remoteById = new Map(remoteRows.map((row) => [row.id, row]));
+
+    for (const local0 of listReqs()) {
+      if (local0.processing === '整理中' || board?.hasPendingReqWrite(local0.id)) continue;
+      let cur = local0;
+      const remote = remoteById.get(cur.id);
+      const base = cur.bitableSync;
+
+      const localAheadOfBase = Boolean(
+        base &&
+        (cur.status !== base.status ||
+          (cur.assignee ?? '') !== (base.assignee ?? '') ||
+          (cur.deliveryNote ?? '') !== (base.deliveryNote ?? '')),
+      );
+
+      if (localAheadOfBase) {
+        // 本地（如 Web 控制台）有尚未同步到多维表格的新改动：超过 10s 未落表则补推，绝不用旧表回滚本地
+        if (board && now - Date.parse(cur.updatedAt) >= 10_000) {
+          await projectReq(cur);
+          cur = readReq(cur.id) ?? cur;
+        }
+      } else if (remote) {
+        // 首次建立基线时，若历史上早已处于「已交付」，静默对齐基线不补发陈旧通知
+        if (!base && cur.status === '已交付' && remote.status === '已交付' && !cur.deliveryNotifiedAt && cur.deliveryPendingSince !== '0') {
+          cur = saveReq(
+            {
+              ...cur,
+              deliveryNotifiedAt: cur.updatedAt,
+              bitableSync: {
+                status: cur.status,
+                assignee: remote.assigneeId ?? cur.assignee ?? '',
+                deliveryNote: remote.deliveryNote ?? cur.deliveryNote ?? '',
+              },
+            },
+            Date.parse(cur.updatedAt),
+          );
+        } else {
+          const validRemoteStatus = remote.status && REQ_STATUS_OPTIONS.includes(remote.status)
+            ? (remote.status as ReqStatus)
+            : undefined;
+          const statusChanged = Boolean(validRemoteStatus && validRemoteStatus !== (base?.status ?? cur.status));
+          const remoteAssignee = remote.assigneeId ?? '';
+          const assigneeChanged = remote.hasAssigneeColumn && (
+            base
+              ? remoteAssignee !== (base.assignee ?? '')
+              : Boolean(remoteAssignee) && remoteAssignee !== (cur.assignee ?? '')
+          );
+          let remoteDeliveryNote = remote.deliveryNote ?? '';
+          // 若填表人把上线说明写在了「备注」而非「交付说明」且状态刚改为已交付，自动兜底提取
+          if (!remoteDeliveryNote && validRemoteStatus === '已交付' && remote.note && remote.note !== (cur.note ?? '')) {
+            remoteDeliveryNote = remote.note;
+          }
+          const deliveryNoteChanged = (remote.hasDeliveryNoteColumn || Boolean(remoteDeliveryNote)) && (
+            base
+              ? remoteDeliveryNote !== (base.deliveryNote ?? '')
+              : Boolean(remoteDeliveryNote) && remoteDeliveryNote !== (cur.deliveryNote ?? '')
+          );
+
+          if (statusChanged || assigneeChanged || deliveryNoteChanged || !base) {
+            const nextStatus = statusChanged && validRemoteStatus ? validRemoteStatus : cur.status;
+            const nextAssignee = assigneeChanged ? remoteAssignee : cur.assignee;
+            const nextAssigneeName = assigneeChanged
+              ? remote.assigneeName
+              : (remote.assigneeId && remote.assigneeId === cur.assignee ? (remote.assigneeName ?? cur.assigneeName) : cur.assigneeName);
+            const nextDeliveryNote = deliveryNoteChanged ? remoteDeliveryNote : cur.deliveryNote;
+            const nowIso = new Date(now).toISOString();
+
+            const lifecyclePatch: Partial<Requirement> = {};
+            if (statusChanged && nextStatus !== cur.status) {
+              ctx.port.dropPending?.(cur.id);
+              ctx.log(`${cur.id} 多维表格状态同步：${cur.status} → ${nextStatus}${nextAssignee ? `（处理人 ${nextAssignee.slice(-6)}）` : ''}`);
+              if (nextStatus === '已交付') {
+                lifecyclePatch.deliveredAt = nowIso;
+                if (!nextDeliveryNote?.trim() && graceMs > 0) {
+                  lifecyclePatch.deliveryPendingSince = nowIso;
+                }
+              } else if (cur.status === '已交付') {
+                lifecyclePatch.deliveryNotifiedAt = undefined;
+                lifecyclePatch.deliveryPendingSince = undefined;
+                lifecyclePatch.verificationStatus = undefined;
+              }
+            }
+
+            const mutated = statusChanged || assigneeChanged || deliveryNoteChanged;
+            cur = saveReq(
+              {
+                ...cur,
+                status: nextStatus,
+                ...(nextAssignee !== undefined ? { assignee: nextAssignee } : {}),
+                assigneeName: nextAssigneeName,
+                ...(nextDeliveryNote !== undefined ? { deliveryNote: nextDeliveryNote } : {}),
+                ...lifecyclePatch,
+                bitableSync: {
+                  status: nextStatus,
+                  assignee: nextAssignee ?? remoteAssignee,
+                  deliveryNote: nextDeliveryNote ?? remoteDeliveryNote,
+                },
+              },
+              mutated ? now : Date.parse(cur.updatedAt),
+            );
+            if (mutated) synced.push(cur.id);
+          }
+        }
+      }
+
+      // 检查是否需要向原话题提出人发送「🎉 需求已交付」通知卡
+      if (cur.status === '已交付' && !cur.deliveryNotifiedAt) {
+        const hasNote = Boolean(cur.deliveryNote?.trim());
+        const immediateFromConsole = cur.deliveryPendingSince === '0';
+        if (hasNote || immediateFromConsole || graceMs <= 0) {
+          cur = await notifyReqDelivered(ctx, cur, now);
+          notified.push(cur.id);
+        } else if (!cur.deliveryPendingSince) {
+          saveReq({ ...cur, deliveryPendingSince: new Date(now).toISOString() }, Date.parse(cur.updatedAt));
+        } else if (now - Date.parse(cur.deliveryPendingSince) >= graceMs) {
+          cur = await notifyReqDelivered(ctx, cur, now);
+          notified.push(cur.id);
+        }
+      }
+    }
+  } finally {
+    syncingBitable = false;
+  }
+  return { synced, notified };
+}
+
+/** 处理提出人在「🎉 需求已交付」卡片上点击「✅ 验证通过 / ❓ 效果不符」回调 */
+export async function handleReqFeedbackCard(
+  ctx: DaemonContext,
+  value: CardAction,
+  note: string | undefined,
+  operator: string | undefined,
+  _context?: { chatId?: string; messageId?: string },
+): Promise<Record<string, unknown> | 'failed' | 'denied'> {
+  if (!REQ_RE.test(value.key) || (value.answer !== 'pass' && value.answer !== 'issue')) return 'failed';
+  const r = readReq(value.key);
+  if (!r) return 'failed';
+  const allowed = new Set([r.requester, r.assignee, ownerOf(ctx, r)].filter((x): x is string => Boolean(x?.trim())));
+  if (operator && operator !== 'unknown' && allowed.size > 0 && !allowed.has(operator)) {
+    return 'denied';
+  }
+  const bodyMd = formatReqDeliveryBody(deliveryCardInputOf(r));
+  const cleanNote = note?.trim();
+  const nowIso = new Date().toISOString();
+
+  if (value.answer === 'pass') {
+    const tag = `［提出人已确认验收通过${cleanNote ? `：${cleanNote}` : ''}］`;
+    const mergedNote = r.note?.includes(tag) ? r.note : [r.note, tag].filter(Boolean).join(' ');
+    save(ctx, {
+      ...r,
+      verificationStatus: '已验收',
+      verifiedAt: nowIso,
+      note: mergedNote,
+    });
+    ctx.log(`${r.id} 提出人已确认验收通过`);
+    return reqDeliveryResolvedCard(r.id, bodyMd, true, cleanNote);
+  }
+
+  // 效果不符 / 有疑问：自动把需求状态退回「开发中」（同步回多维表格），清除通知标记，并在话题里 @处理人 跟进
+  const tag = `［验收反馈待跟进${cleanNote ? `：${cleanNote}` : ''}］`;
+  const mergedNote = [r.note, tag].filter(Boolean).join(' ');
+  const reopened = save(ctx, {
+    ...r,
+    status: '开发中',
+    verificationStatus: '待跟进',
+    deliveryNotifiedAt: undefined,
+    deliveryPendingSince: undefined,
+    note: mergedNote,
+  });
+  ctx.log(`${r.id} 提出人反馈效果不符，已退回「开发中」`);
+  const atHandler = reopened.assignee && isFeishuUserOpenId(reopened.assignee) ? `${at(reopened.assignee)} ` : '';
+  const atReq = isFeishuUserOpenId(reopened.requester) ? at(reopened.requester) : '提出人';
+  await ctx.port.notify(
+    reopened.id,
+    `${atHandler}${atReq} 反馈 **${reopened.id}** 交付效果待跟进${cleanNote ? `：${cleanNote}` : '，请在本话题补充具体现象或截图'}。（多维表格状态已自动切回「开发中」）`,
+    threadOf(reopened),
+  );
+  return reqDeliveryResolvedCard(r.id, bodyMd, false, cleanNote);
+}
+
 export function startReqTicker(ctx: DaemonContext): void {
-  setInterval(() => remindStale(ctx), 24 * 3600_000);
+  setInterval(() => remindStale(ctx), 24 * 3600_000).unref?.();
+  const poll = () => {
+    void syncReqsFromBitable(ctx).catch((err: Error) => ctx.log(`需求池多维表格反向同步失败：${err.message.slice(0, 160)}`));
+  };
+  setTimeout(poll, 15_000).unref?.();
+  setInterval(poll, BITABLE_REQ_POLL_MS).unref?.();
 }
 
 /** 事件订阅：工单闭环 → onTicketClosed */

@@ -8,7 +8,7 @@ import { readEnvVar, upsertEnvVar } from '../onboarding.js';
 import { isPaused } from '../pause.js';
 import { dataDir } from '../paths.js';
 import { loadProjects, type Project } from '../projects.js';
-import { listReqs } from '../requirements.js';
+import { listReqs, OPEN_STATUSES } from '../requirements.js';
 import { readSnapshot } from '../ticket.js';
 import type { TicketState } from '../types.js';
 import type { RuntimeSnapshot } from '../daemon/lifecycle.js';
@@ -302,7 +302,7 @@ export function buildOverview(opts: { dir: string; watchdogLog: string; now?: nu
     stopPending: fs.existsSync(path.join(opts.dir, 'daemon.stop')),
     reloadPending: fs.existsSync(path.join(opts.dir, 'env.reload')),
     tickets,
-    reqs: { total: reqs.length, open: reqs.filter((r) => ['梳理中', '待确认', '待排期', '已排期', '已转工单'].includes(r.status)).length },
+    reqs: { total: reqs.length, open: reqs.filter((r) => OPEN_STATUSES.includes(r.status)).length },
     todayCost,
     todayCostStatus,
     attention: attentionItems(runtime, now),

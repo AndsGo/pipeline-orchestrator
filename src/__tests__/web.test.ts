@@ -1,11 +1,21 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createReq, readReq } from '../requirements.js';
 import { createWebServer, mountRoutes } from '../web/server.js';
 
 /** web 服务的挂载规则：缺哪组配置就不挂哪组，但服务照样起来；预览永远在 */
 const GITLAB = { GITLAB_URL: 'http://git', GITLAB_API_TOKEN: 't', GITLAB_WEBHOOK_SECRET: 'sek', GITLAB_REPO_MAP: '{"g/p":"/r"}' };
 let close: (() => void) | undefined;
-afterEach(() => close?.());
+const tmpDirs: string[] = [];
+afterEach(() => {
+  close?.();
+  close = undefined;
+  vi.unstubAllEnvs();
+  while (tmpDirs.length) fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+});
 
 async function serve(env: NodeJS.ProcessEnv): Promise<string> {
   const server = createWebServer(mountRoutes(env, () => {}));
@@ -42,5 +52,52 @@ describe('web 服务挂载', () => {
     const base = await serve({ ...GITLAB });
     expect((await fetch(`${base}/`)).status).toBe(404);
     expect((await fetch(`${base}/api/overview`)).status).toBe(404);
+  });
+
+  it('控制台 PUT /api/reqs/:id 支持指派与清空需求处理人', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-req-'));
+    tmpDirs.push(dir);
+    vi.stubEnv('PIPELINE_DATA_DIR', dir);
+    vi.stubEnv('BITABLE_APP_TOKEN', '');
+    createReq({ project: 'odoo-product', requester: 'ou_req_user', chatId: 'oc_1', rootId: 'om_1', raw: '测试需求' });
+
+    const base = await serve({ CONSOLE_TOKEN: 'long-enough' });
+    const login = await fetch(`${base}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'long-enough' }),
+    });
+    expect(login.status).toBe(200);
+    const cookie = login.headers.get('set-cookie')?.split(';')[0] ?? '';
+
+    const assignRes = await fetch(`${base}/api/reqs/REQ-001`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ assignee: '  ou_handler_001  ', status: '开发中', deliveryNote: '已在工作台上线' }),
+    });
+    expect(assignRes.status).toBe(200);
+    expect(await assignRes.json()).toMatchObject({
+      id: 'REQ-001',
+      assignee: 'ou_handler_001',
+      status: '开发中',
+      deliveryNote: '已在工作台上线',
+    });
+    expect(readReq('REQ-001')).toMatchObject({
+      assignee: 'ou_handler_001',
+      status: '开发中',
+      deliveryNote: '已在工作台上线',
+    });
+
+    const deliverRes = await fetch(`${base}/api/reqs/REQ-001`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ assignee: '', status: '已交付' }),
+    });
+    expect(deliverRes.status).toBe(200);
+    expect(readReq('REQ-001')).toMatchObject({
+      assignee: '',
+      status: '已交付',
+      deliveryPendingSince: '0',
+    });
   });
 });

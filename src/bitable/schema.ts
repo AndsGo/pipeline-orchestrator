@@ -1,6 +1,6 @@
 /**
  * 多维表格看板的表结构定义——setup 建表与运行时投影共用的唯一真源。
- * 字段类型：1 文本 / 2 数字 / 3 单选 / 5 日期 / 15 超链接 / 18 单向关联
+ * 字段类型：1 文本 / 2 数字 / 3 单选 / 5 日期 / 11 人员 / 15 超链接 / 18 单向关联
  */
 
 export const STAGE_CN: Record<string, string> = {
@@ -39,6 +39,7 @@ const date = (name: string): FieldDef => ({
   property: { date_formatter: 'yyyy/MM/dd HH:mm', auto_fill: false },
 });
 const text = (name: string): FieldDef => ({ field_name: name, type: 1 });
+const person = (name: string, multiple = false): FieldDef => ({ field_name: name, type: 11, property: { multiple } });
 const url = (name: string): FieldDef => ({ field_name: name, type: 15 });
 
 /** 工单表：一行一个工单，看板视图按「当前阶段」分组 */
@@ -122,13 +123,15 @@ export const GLOSSARY_FIELDS: FieldDef[] = [
 /** 关联字段单独加：需要工单表的 table_id，建表后再补 */
 /** 需求池表：一行一条需求（REQ-001），看板视图按「状态」分组。单向投影，决定走卡片（设计稿 2026-09-23-requirements-pool.md §3） */
 export const REQ_TABLE = '需求池';
-export const REQ_STATUS_OPTIONS = ['梳理中', '待确认', '待排期', '已排期', '已转工单', '已交付', '重复', '搁置', '不做'];
+export const REQ_STATUS_OPTIONS = ['梳理中', '待确认', '待排期', '开发中', '已排期', '已转工单', '已交付', '重复', '搁置', '不做'];
 export const REQ_FIELDS: FieldDef[] = [
   text('需求号'), // 主字段
   text('项目'),
   text('标题'),
   sel('状态', REQ_STATUS_OPTIONS),
-  text('提出人'),
+  person('提出人'),
+  person('处理人'),
+  text('交付说明'),
   text('建议拆分'),
   text('关联工单'),
   text('备注'),

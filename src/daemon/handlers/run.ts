@@ -6,6 +6,7 @@ import { describeProjects, mentionedProject, resolveProject } from '../../projec
 import { describeSlashTarget, resolveSlashTarget } from '../../slashTarget.js';
 import { readSticky, writeSticky } from '../../sticky.js';
 import { type ChatRef, chatIdOf, rootIdOf } from '../../ports.js';
+import { isProgressCardEnabled } from '../../progress.js';
 import { executeShortcut, findProjectShortcut } from '../../shortcuts.js';
 import type { CommandOf, DaemonContext } from '../context.js';
 import { isBusinessAudience, isExplicitMutationRequest } from '../adhoc.js';
@@ -109,7 +110,7 @@ export async function handle(ctx: DaemonContext, c: CommandOf<'run'>, sender: st
       log('  已确认，开始执行');
     }
   }
-  if (!rootIdOf(chat)) await port.notify('执行', `在 ${project.alias} 上执行：${cleanDisplayTitle(c.text, 80)}…`, chat);
+  if (!rootIdOf(chat) && (!port.startProgress || !isProgressCardEnabled())) await port.notify('执行', `在 ${project.alias} 上执行：${cleanDisplayTitle(c.text, 80)}…`, chat);
   // 命中相关经验/术语就带上（无关时为空串，简单问题不受噪音干扰）；斜杠指令不能前置任何文字，否则展不开
   const kbBrief = isSlashCmd ? '' : await fetchKnowledgeBrief(c.text, project.alias, 6, { businessAudience: isBusinessAudience(project.repo) });
   const glBrief = isSlashCmd ? '' : await fetchGlossaryBrief(c.text, project.alias);

@@ -20,10 +20,12 @@ import {
   resolvedCard,
   resultCard,
   outputCards,
+  progressCard,
   statusCard,
   type CardAction,
   type QuestionItem,
 } from './card.js';
+import type { ProgressSnapshot } from '../progress.js';
 
 export interface FeishuConfig {
   appId: string;
@@ -58,6 +60,28 @@ interface Pending {
   strictOptions?: boolean;
   /** 只认这些人（open_id）的回答：需求排期卡只认负责人。空 = 谁都可以 */
   allowed?: string[];
+  /** 卡片投递所在的群与话题作用域，防止 A 话题弹出的临时选择卡跨话题拦截 B 话题提问 */
+  chatId?: string;
+  rootId?: string;
+  /** 同源去重键（如同一结果卡重复点击「转产品需求」）：新卡注册时自动作废旧卡 */
+  dedupeKey?: string;
+  /** 实际点击或文字回答该卡片的操作人 open_id 回调 */
+  onActor?: (actor: string | undefined) => void;
+  /** 临时交互卡超时自动释放定时器 */
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+/** 临时单选控制卡默认存活时间（30 分钟未点自动释放，防止长期驻留内存锁死后续对话；REQ-* 排期卡不限时） */
+export const DEFAULT_TRANSIENT_CHOOSE_TTL_MS = 30 * 60 * 1000;
+
+export interface ChooseOptionOpts {
+  allowed?: string[];
+  label?: string;
+  dedupeKey?: string;
+  /** 超时毫秒数；传 0 表示永不过期；未传时对非 REQ-* 临时选择卡默认 30 分钟过期 */
+  ttlMs?: number;
+  /** 卡片归位时回传实际操作人 open_id（供排期卡等自动记录实际处理人） */
+  onActor?: (actor: string | undefined) => void;
 }
 
 /** dropPending 给等待方的值：卡被作废了（需求说明出了新版，旧确认卡不再算数） */
@@ -116,6 +140,7 @@ export interface IncomingMessage {
 export class FeishuPort implements InteractionPort {
   onBugAction?: (value: CardAction, note: string | undefined, actor: string | undefined, context?: { chatId?: string; messageId?: string }) => Promise<Record<string, unknown> | 'failed'>;
   onEscalateAction?: (value: CardAction, operator: string | undefined, context?: { chatId?: string; messageId?: string }) => Promise<Record<string, unknown> | 'failed' | 'denied'>;
+  onReqFeedbackAction?: (value: CardAction, note: string | undefined, operator: string | undefined, context?: { chatId?: string; messageId?: string }) => Promise<Record<string, unknown> | 'failed' | 'denied'>;
   private pending = new Map<string, Pending>();
   private seq = 0;
 
@@ -149,14 +174,22 @@ export class FeishuPort implements InteractionPort {
           data?.operator?.open_id,
           { chatId: data?.context?.open_chat_id, messageId: data?.context?.open_message_id },
         );
-        if (update === 'denied') return { toast: { type: 'warning', content: '这张卡只有指定的人能处理（需求排期卡只认项目负责人）' } };
+        if (update === 'denied') {
+          const actionKind = (data?.action?.value as CardAction | undefined)?.kind;
+          const denyMsg = actionKind === 'req-feedback'
+            ? '这张交付验收卡仅限需求提出人或处理人确认'
+            : '这张卡只有指定的人能处理（需求排期卡只认项目负责人）';
+          return { toast: { type: 'warning', content: denyMsg } };
+        }
         if (update === 'failed') {
           const actionKind = (data.action?.value as CardAction)?.kind;
           const errMsg = actionKind === 'bug'
             ? 'Bug操作未完成，请查看提示并使用最新材料'
             : actionKind === 'escalate'
               ? '转单未完成，请稍后重试'
-              : '展开失败，原卡已保留，请稍后重试';
+              : actionKind === 'req-feedback'
+                ? '验收反馈未完成，请稍后重试'
+                : '展开失败，原卡已保留，请稍后重试';
           return { toast: { type: 'error', content: errMsg } };
         }
         return update
@@ -434,6 +467,7 @@ export class FeishuPort implements InteractionPort {
     if (!value?.key) return null;
     if (value.kind === 'bug') return this.onBugAction ? this.onBugAction(value, formValue?.note?.trim(), operator, context) : 'denied';
     if (value.kind === 'escalate') return this.onEscalateAction ? this.onEscalateAction(value, operator, context) : 'denied';
+    if (value.kind === 'req-feedback') return this.onReqFeedbackAction ? this.onReqFeedbackAction(value, formValue?.note?.trim(), operator, context) : 'denied';
     if (value.kind === 'output') {
       if (value.level !== 'concise' && value.level !== 'professional') return null;
       const record = readOutputRecord(value.key);
@@ -452,9 +486,11 @@ export class FeishuPort implements InteractionPort {
     const p = this.pending.get(value.key);
     if (!p) return null;
     if (p.allowed?.length && operator && !p.allowed.includes(operator)) return 'denied';
+    if (p.timer) clearTimeout(p.timer);
     this.pending.delete(value.key);
     const result = value.kind === 'gate' ? (value.decision ?? 'reject') : (value.answer ?? '');
     const note = formValue?.note?.trim() || undefined;
+    p.onActor?.(operator);
     p.resolve({ value: result, note });
     // 合并卡片：标记该项已答并重绘整卡，其余项的按钮必须保留
     if (p.group) {
@@ -478,6 +514,10 @@ export class FeishuPort implements InteractionPort {
   }
 
   sendBugCard(card: Record<string, unknown>, to: ChatRef): Promise<string | undefined> {
+    return this.postCard(card, to);
+  }
+
+  sendReqDeliveryCard(card: Record<string, unknown>, to: ChatRef): Promise<string | undefined> {
     return this.postCard(card, to);
   }
 
@@ -518,9 +558,33 @@ export class FeishuPort implements InteractionPort {
       ticket?: string;
       strictOptions?: boolean;
       allowed?: string[];
+      chatId?: string;
+      rootId?: string;
+      dedupeKey?: string;
+      ttlMs?: number;
+      onActor?: (actor: string | undefined) => void;
     },
   ): Promise<{ value: string; note?: string }> {
-    return new Promise((resolve) => this.pending.set(key, { resolve, resolvedTitle, contextBody, ...meta }));
+    if (meta.dedupeKey) {
+      for (const [oldKey, old] of [...this.pending.entries()]) {
+        if (old.dedupeKey !== meta.dedupeKey) continue;
+        if (old.timer) clearTimeout(old.timer);
+        this.pending.delete(oldKey);
+        old.resolve({ value: DROPPED });
+      }
+    }
+    return new Promise((resolve) => {
+      const timer = meta.ttlMs && meta.ttlMs > 0
+        ? setTimeout(() => {
+            const cur = this.pending.get(key);
+            if (!cur) return;
+            this.pending.delete(key);
+            cur.resolve({ value: DROPPED });
+          }, meta.ttlMs)
+        : undefined;
+      timer?.unref?.();
+      this.pending.set(key, { resolve, resolvedTitle, contextBody, ...meta, timer });
+    });
   }
 
   /** 当前待回答项；给出 ticket 则只列该工单的（供意图识别构建现场上下文） */
@@ -533,6 +597,7 @@ export class FeishuPort implements InteractionPort {
     let n = 0;
     for (const [key, p] of [...this.pending.entries()]) {
       if (p.ticket !== ticket) continue;
+      if (p.timer) clearTimeout(p.timer);
       this.pending.delete(key);
       p.resolve({ value: DROPPED });
       n++;
@@ -540,15 +605,37 @@ export class FeishuPort implements InteractionPort {
     return n;
   }
 
+  private matchesOriginScope(p: Pending, onlyTicket: string | undefined, origin?: { chatId?: string; rootId?: string }): boolean {
+    if (!origin) return true;
+    if (origin.chatId && p.chatId && p.chatId !== origin.chatId) return false;
+    if (origin.rootId) {
+      if (p.rootId && p.rootId !== origin.rootId) return false;
+      if (!p.rootId && (!onlyTicket || p.ticket !== onlyTicket)) return false;
+      return true;
+    }
+    // 主线发言：不跨话题触发子话题里弹出的临时单选控制卡（strictOptions）
+    if (p.strictOptions && p.rootId) return false;
+    return true;
+  }
+
   /**
    * 用群里的一句话回答待确认卡片。
    * allowFreeText=false 时只接受明确表决/选项匹配，避免把指令误当成答案；
    * 支持 "Q2 不通过 页面报500" 形式指定目标并附带说明。
    */
-  tryAnswerByText(text: string, allowFreeText = false, onlyTicket?: string, sender?: string): TextAnswerResult {
-    // 工单话题里的话只可能在答这张单的卡：别让别的单的 Q1 抢答；只认指定人的卡（排期卡）不让旁人打字答掉
+  tryAnswerByText(
+    text: string,
+    allowFreeText = false,
+    onlyTicket?: string,
+    sender?: string,
+    origin?: { chatId?: string; rootId?: string },
+  ): TextAnswerResult {
+    // 工单话题里的话只可能在答这张单的卡：别让别的单的 Q1 抢答；只认指定人的卡（排期卡）不让旁人打字答掉；跨话题临时卡不串扰
     const entries = [...this.pending.entries()].filter(
-      ([, p]) => (!onlyTicket || p.ticket === onlyTicket) && (!sender || !p.allowed?.length || p.allowed.includes(sender)),
+      ([, p]) =>
+        (!onlyTicket || p.ticket === onlyTicket) &&
+        (!sender || !p.allowed?.length || p.allowed.includes(sender)) &&
+        this.matchesOriginScope(p, onlyTicket, origin),
     );
     if (!entries.length) return { status: 'none' };
     const labels = () => entries.map(([, p]) => p.label).join('、');
@@ -563,7 +650,7 @@ export class FeishuPort implements InteractionPort {
       const done: string[] = [];
       const skipped: string[] = [];
       for (const [key, p] of entries) {
-        const r = this.resolveOne(key, p, want, false);
+        const r = this.resolveOne(key, p, want, false, sender);
         if (r) done.push(p.label);
         else skipped.push(p.label);
       }
@@ -586,7 +673,7 @@ export class FeishuPort implements InteractionPort {
       let note: string | undefined;
       let resolvedAnswer = body;
       for (const [key, p] of hit) {
-        const r = this.resolveOne(key, p, body, allowFreeText);
+        const r = this.resolveOne(key, p, body, allowFreeText, sender);
         if (r) {
           done.push(p.label);
           note = r.note;
@@ -600,15 +687,78 @@ export class FeishuPort implements InteractionPort {
     }
 
     if (entries.length > 1) {
+      const matched = entries
+        .map(([key, p]) => ({ key, p, m: this.matchOne(p, body0, allowFreeText) }))
+        .filter((x): x is { key: string; p: Pending; m: { answer: string; note?: string } } => x.m !== null);
+      // 没有任何一张待答卡能匹配这句话（如正常业务提问）：直接放行，绝不劫持！
+      if (!matched.length) return { status: 'none' };
+      const hasQuestionIds = entries.some(([, p]) => /^Q\d+$/i.test(p.label) || Boolean(p.group));
+      // 多张独立单选卡（非 Q1/Q2 合并问卷、非 gate）仅唯一 1 张匹配该选项时，直接归位
+      if (matched.length === 1 && !allowFreeText && !hasQuestionIds && matched[0].p.kind !== 'gate') {
+        const { key, p, m } = matched[0];
+        this.commitOne(key, p, m, sender);
+        return { status: 'resolved', label: p.label, answer: m.answer, note: m.note };
+      }
+      if (hasQuestionIds) {
+        const qSample = entries.find(([, p]) => /^Q\d+$/i.test(p.label))?.[1] ?? entries[0][1];
+        return {
+          status: 'ambiguous',
+          detail: `有 ${entries.length} 项待回答（${labels()}）：请点卡片按钮，或用「${qSample.label} 通过」指明，或用「全部通过」一次答完`,
+        };
+      }
+      const cardNames = entries
+        .map(([, p]) => (p.ticket && p.ticket !== p.label ? `${p.ticket}（${p.label}）` : p.label))
+        .join('、');
       return {
         status: 'ambiguous',
-        detail: `有 ${entries.length} 项待回答（${labels()}）：请点卡片按钮，或用「${entries[0][1].label} 通过」指明，或用「全部通过」一次答完`,
+        detail: `当前有 ${entries.length} 张待确认卡片（${cardNames}）：请直接点击对应卡片上的按钮完成选择`,
       };
     }
 
     const [key, p] = entries[0];
-    const r = this.resolveOne(key, p, body0, allowFreeText);
+    const r = this.resolveOne(key, p, body0, allowFreeText, sender);
     return r ? { status: 'resolved', label: p.label, answer: r.answer, note: r.note } : { status: 'none' };
+  }
+
+  /** 纯匹配试算（无副作用）：判断一句话是否能作为某待答卡的有效回答 */
+  private matchOne(
+    p: Pending,
+    body: string,
+    allowFreeText: boolean,
+  ): { answer: string; note?: string } | null {
+    if (p.kind === 'gate') {
+      if (APPROVE.test(body)) {
+        return { answer: 'approve', note: body.replace(APPROVE, '').trim() || undefined };
+      }
+      if (REJECT.test(body)) {
+        return { answer: 'reject', note: body.replace(REJECT, '').trim() || undefined };
+      }
+      return null;
+    }
+    const opt = p.options?.find((o) => body === o) ?? p.options?.find((o) => body.startsWith(o));
+    if (opt) {
+      return { answer: opt, note: body.slice(opt.length).trim() || undefined };
+    }
+    if (allowFreeText && !p.strictOptions) {
+      return { answer: body };
+    }
+    return null;
+  }
+
+  private commitOne(key: string, p: Pending, matched: { answer: string; note?: string }, actor?: string): void {
+    if (p.timer) clearTimeout(p.timer);
+    this.pending.delete(key);
+    p.onActor?.(actor);
+    p.resolve({ value: matched.answer, note: matched.note });
+    if (p.group) {
+      const item = p.group.items.find((i) => i.key === key);
+      if (item) {
+        item.answer = matched.answer;
+        item.note = matched.note;
+      }
+      // 打字回答无回调窗口，主动原位更新卡片
+      if (p.group.messageId) void this.patchCard(p.group.messageId, questionsCard(p.group.ticket, p.group.items));
+    }
   }
 
   /** 把一句话解析成某一项的答案并归位；无法解析返回 null */
@@ -617,42 +767,17 @@ export class FeishuPort implements InteractionPort {
     p: Pending,
     body: string,
     allowFreeText: boolean,
+    actor?: string,
   ): { answer: string; note?: string } | null {
-    let answer: string;
-    let note: string | undefined;
-    if (p.kind === 'gate') {
-      if (APPROVE.test(body)) {
-        answer = 'approve';
-        note = body.replace(APPROVE, '').trim() || undefined;
-      } else if (REJECT.test(body)) {
-        answer = 'reject';
-        note = body.replace(REJECT, '').trim() || undefined;
-      } else return null;
-    } else {
-      const opt = p.options?.find((o) => body === o) ?? p.options?.find((o) => body.startsWith(o));
-      if (opt) {
-        answer = opt;
-        note = body.slice(opt.length).trim() || undefined;
-      } else if (allowFreeText && !p.strictOptions) {
-        answer = body;
-      } else return null;
-    }
-    this.pending.delete(key);
-    p.resolve({ value: answer, note });
-    if (p.group) {
-      const item = p.group.items.find((i) => i.key === key);
-      if (item) {
-        item.answer = answer;
-        item.note = note;
-      }
-      // 打字回答无回调窗口，主动原位更新卡片
-      if (p.group.messageId) void this.patchCard(p.group.messageId, questionsCard(p.group.ticket, p.group.items));
-    }
-    return { answer, note };
+    const matched = this.matchOne(p, body, allowFreeText);
+    if (!matched) return null;
+    this.commitOne(key, p, matched, actor);
+    return matched;
   }
 
   /** 多个问题合并成一张卡片一次发出；每项被回答后原位更新，不再刷屏 */
   async askQuestions(ticket: string, questions: OpenQuestion[]): Promise<Answer[]> {
+    const target = this.targetFor(ticket);
     const group: QuestionGroup = {
       ticket,
       items: questions.map((q) => ({ q, key: this.nextKey(`ans:${ticket}:${q.id}`) })),
@@ -664,9 +789,11 @@ export class FeishuPort implements InteractionPort {
         options: it.q.options,
         group,
         ticket,
+        chatId: target.chatId ?? this.cfg.chatId,
+        rootId: target.rootId,
       }).then(({ value, note }) => ({ id: it.q.id, question: it.q.question, answer: value, note })),
     );
-    group.messageId = await this.postCard(questionsCard(ticket, group.items), this.targetFor(ticket));
+    group.messageId = await this.postCard(questionsCard(ticket, group.items), target);
     await this.pointMain(ticket, `回答 ${group.items.length} 个问题`);
     return Promise.all(waits);
   }
@@ -680,8 +807,15 @@ export class FeishuPort implements InteractionPort {
     opts?: GateOutputOptions,
   ): Promise<GateDecision> {
     const key = this.nextKey(`gate:${ticket}:${gate}`);
-    const wait = this.waitFor(key, `${ticket} 卡点 ${gate} 已处理`, summary, { kind: 'gate', label: gate, ticket, allowed: opts?.allowed });
     const target = this.targetFor(ticket);
+    const wait = this.waitFor(key, `${ticket} 卡点 ${gate} 已处理`, summary, {
+      kind: 'gate',
+      label: gate,
+      ticket,
+      allowed: opts?.allowed,
+      chatId: target.chatId ?? this.cfg.chatId,
+      rootId: target.rootId,
+    });
     const record = createOutputRecord({ repo: opts?.repo, project: opts?.project, stage: 'confirmation', title: `${ticket} ${gate}`,
       summary, detail: opts?.fullDetail ?? detail ?? summary, risks: concerns,
       actions: opts?.actions ?? ['通过后继续后续流程；驳回后按意见修订，再次确认。'], evidence: [], materialRevision: opts?.materialRevision, sourceRef: ticket },
@@ -846,11 +980,16 @@ export class FeishuPort implements InteractionPort {
     }
   }
 
-  async sendOutput(draft: OutputDraft, to?: ChatRef, resolution?: OutputResolution): Promise<string | undefined> {
+  async sendOutput(draft: OutputDraft, to?: ChatRef, resolution?: OutputResolution, opts?: { replaceMessageId?: string }): Promise<string | undefined> {
     const target = this.targetFor(draft.sourceRef ?? draft.project ?? draft.title, to);
     const record = createOutputRecord(draft, { chatId: target.chatId ?? this.cfg.chatId, rootId: target.rootId }, resolution);
     const cards = outputCards(record);
-    const mid = await this.postCard(cards[0], target);
+    let mid: string | undefined;
+    if (opts?.replaceMessageId) {
+      const patched = await this.patchCard(opts.replaceMessageId, cards[0]);
+      if (patched) mid = opts.replaceMessageId;
+    }
+    if (!mid) mid = await this.postCard(cards[0], target);
     if (mid) {
       bindOutputMessage(record.id, mid);
       this.outputByMessage.set(mid, record.id);
@@ -860,6 +999,28 @@ export class FeishuPort implements InteractionPort {
       await this.sendOutputAttachment(record, { ...target, chatId: target.chatId ?? this.cfg.chatId });
     }
     return mid;
+  }
+
+  /** 发送流式进度卡（蓝色顶栏，不含 @提问人）；失败返回 undefined 不阻断主流程 */
+  async startProgress(snapshot: ProgressSnapshot, to?: ChatRef): Promise<string | undefined> {
+    try {
+      return await this.postCard(progressCard(snapshot), this.targetFor(snapshot.project, to));
+    } catch (e) {
+      console.warn(`[feishu] 进度卡发送失败（不影响主流程）：${(e as Error).message.slice(0, 120)}`);
+      return undefined;
+    }
+  }
+
+  /** 原位刷新流式进度卡 */
+  async updateProgress(messageId: string, snapshot: ProgressSnapshot): Promise<boolean> {
+    if (!messageId) return false;
+    return this.patchCard(messageId, progressCard(snapshot));
+  }
+
+  /** 失败收尾时将流式进度卡原位替换为橙色未完成卡，避免群里遗留死进度卡 */
+  async finishProgressError(messageId: string, title: string, body: string, footer?: string): Promise<boolean> {
+    if (!messageId) return false;
+    return this.patchCard(messageId, resultCard(title, body, footer, 'orange'));
   }
 
   async showOutput(id: string, level: OutputLevel, to?: ChatRef): Promise<boolean> {
@@ -1005,17 +1166,25 @@ export class FeishuPort implements InteractionPort {
   }
 
   /** 让人从候选里选一个（识别不确定时用，比"没听懂"友好） */
-  async chooseOption(ticket: string, question: string, options: string[], to?: ChatRef, opts?: { allowed?: string[] }): Promise<string> {
+  async chooseOption(ticket: string, question: string, options: string[], to?: ChatRef, opts?: ChooseOptionOpts): Promise<string> {
     const key = this.nextKey(`choose:${ticket}`);
+    const target = this.targetFor(ticket, to);
+    const defaultTtl = /^REQ-\d+$/i.test(ticket) ? 0 : DEFAULT_TRANSIENT_CHOOSE_TTL_MS;
+    const ttlMs = opts?.ttlMs ?? defaultTtl;
     const wait = this.waitFor(key, `${ticket} 已选择`, question, {
       kind: 'answer',
-      label: '选择',
+      label: opts?.label ?? '选择',
       options,
       ticket,
       strictOptions: true,
       allowed: opts?.allowed,
+      chatId: target.chatId ?? this.cfg.chatId,
+      rootId: target.rootId,
+      dedupeKey: opts?.dedupeKey,
+      ttlMs,
+      onActor: opts?.onActor,
     });
-    await this.postCard(chooseCard(ticket, question, options, key), this.targetFor(ticket, to));
+    await this.postCard(chooseCard(ticket, question, options, key), target);
     if (to === undefined) await this.pointMain(ticket, question.split('\n')[0].slice(0, 60));
     return (await wait).value;
   }
@@ -1023,8 +1192,15 @@ export class FeishuPort implements InteractionPort {
   /** 破坏性指令确认：返回是否执行 */
   async confirmCommand(ticket: string, what: string, to?: ChatRef): Promise<boolean> {
     const key = this.nextKey(`cmd:${ticket}`);
-    const wait = this.waitFor(key, `${ticket} 操作已处理`, what, { kind: 'gate', label: '确认操作' });
-    await this.postCard(confirmCard(ticket, what, key), this.targetFor(ticket, to));
+    const target = this.targetFor(ticket, to);
+    const wait = this.waitFor(key, `${ticket} 操作已处理`, what, {
+      kind: 'gate',
+      label: '确认操作',
+      chatId: target.chatId ?? this.cfg.chatId,
+      rootId: target.rootId,
+      ttlMs: DEFAULT_TRANSIENT_CHOOSE_TTL_MS,
+    });
+    await this.postCard(confirmCard(ticket, what, key), target);
     return (await wait).value === 'approve';
   }
 

@@ -7,10 +7,10 @@ import { dataDir } from './paths.js';
  * 这里只放存储与纯函数；飞书交互与转工单在 src/daemon/reqFlow.ts。
  */
 
-export type ReqStatus = '梳理中' | '待确认' | '待排期' | '已排期' | '已转工单' | '已交付' | '重复' | '搁置' | '不做';
+export type ReqStatus = '梳理中' | '待确认' | '待排期' | '开发中' | '已排期' | '已转工单' | '已交付' | '重复' | '搁置' | '不做';
 
 /** 还没关闭的状态：/pool 列这些，查重也只比这些 */
-export const OPEN_STATUSES: ReqStatus[] = ['梳理中', '待确认', '待排期', '已排期', '已转工单'];
+export const OPEN_STATUSES: ReqStatus[] = ['梳理中', '待确认', '待排期', '开发中', '已排期', '已转工单'];
 
 export interface Requirement {
   id: string;
@@ -19,6 +19,27 @@ export interface Requirement {
   title: string;
   /** 提出人 open_id */
   requester: string;
+  /** 处理人 open_id（未分配时为 undefined；显式清空为 ''；undefined 更新时不覆盖多维表格内手选的处理人） */
+  assignee?: string;
+  /** 处理人可读姓名（由多维表格人员列反向同步自动补充，便于通知与界面展示） */
+  assigneeName?: string;
+  /** 给业务提出人的交付说明（多维表格「交付说明」列或控制台填写，状态变为「已交付」时自动回推到原话题） */
+  deliveryNote?: string;
+  /** 标记为已交付的时间 */
+  deliveredAt?: string;
+  /** 已交付状态首次被轮询感知但尚无交付说明的起算时间（留 1 个轮询周期防抖，便于填表人补完交付说明再推送） */
+  deliveryPendingSince?: string;
+  /** 已向原需求话题 @提出人 发送交付闭环通知卡的时间（严格幂等防重；若退回开发中则清除以便下次重新交付时再通知） */
+  deliveryNotifiedAt?: string;
+  /** 提出人在交付通知卡上的验收回访结论 */
+  verificationStatus?: '已验收' | '待跟进';
+  verifiedAt?: string;
+  /** 最近一次与多维表格双向对齐的基线快照（三路合并：区分「多维表格手改」与「本地变更」） */
+  bitableSync?: {
+    status?: ReqStatus;
+    assignee?: string;
+    deliveryNote?: string;
+  };
   chatId: string;
   /** 来源话题根：访谈在这里进行，交付也回这里 @ 提出人 */
   rootId: string;
@@ -99,12 +120,24 @@ export function saveReq(r: Requirement, now = Date.now()): Requirement {
 }
 
 export function createReq(
-  init: Pick<Requirement, 'project' | 'requester' | 'chatId' | 'rootId' | 'raw'>,
+  init: Pick<Requirement, 'project' | 'requester' | 'chatId' | 'rootId' | 'raw'> & { assignee?: string },
   now = Date.now(),
   id = nextReqId(),
 ): Requirement {
   const at = new Date(now).toISOString();
-  return saveReq({ ...init, id, title: '待整理的需求', processing: '待整理', status: '梳理中', tickets: [], rounds: 0, createdAt: at, updatedAt: at }, now);
+  const assignee = init.assignee?.trim() || undefined;
+  return saveReq({
+    ...init,
+    ...(assignee ? { assignee } : { assignee: undefined }),
+    id,
+    title: '待整理的需求',
+    processing: '待整理',
+    status: '梳理中',
+    tickets: [],
+    rounds: 0,
+    createdAt: at,
+    updatedAt: at,
+  }, now);
 }
 
 export function findReqByTicket(ticket: string, all = listReqs()): Requirement | null {

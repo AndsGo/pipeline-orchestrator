@@ -14,7 +14,7 @@ import {
 } from './commands.js';
 import { initBitableSync } from './bitable/sync.js';
 import { appendEvent, listTickets, onEvent } from './events.js';
-import { FeishuPort, feishuConfigFromEnv, type IncomingMessage } from './feishu/port.js';
+import { DROPPED, FeishuPort, feishuConfigFromEnv, type IncomingMessage } from './feishu/port.js';
 import { acquireLock, findOrphanClaude, releaseLock, killHint } from './lock.js';
 import { readLastRunFor, runByCard } from './followup.js';
 import { dataDir } from './paths.js';
@@ -34,7 +34,7 @@ import { announceInterruptedTickets } from './daemon/boot.js';
 import type { DaemonContext } from './daemon/context.js';
 import { dispatch } from './daemon/handlers/index.js';
 import { inflight, startConsoleSignals, startHeartbeat, startKbAudit, startStopFilePoller } from './daemon/lifecycle.js';
-import { recoverReqs, reqEventListener, startReqTicker } from './daemon/reqFlow.js';
+import { handleReqFeedbackCard, recoverReqs, reqEventListener, startReqTicker } from './daemon/reqFlow.js';
 import { readReq, REQ_RE } from './requirements.js';
 import { runTicket } from './ticketRunner.js';
 import { allocateWorkspace } from './workspace.js';
@@ -221,8 +221,8 @@ async function handleMessage(m: IncomingMessage, th: ThreadRec | null): Promise<
   // 批量表决后跟着的新诉求：由下方待答卡片分支填进来，走完 answer 上报后当作新工单继续处理
   let newFromBatchTail: string | undefined;
   if (!slash) {
-    // 有待确认卡片时，先看这句话是不是在回答它（明确表决/选项才拦截，不劫持指令）
-    const ans = port.tryAnswerByText(m.text, false, th?.ticket ?? th?.req ?? th?.bug, m.sender);
+    // 有待确认卡片时，先看这句话是不是在回答它（明确表决/选项才拦截，不劫持指令，且按话题作用域隔离）
+    const ans = port.tryAnswerByText(m.text, false, th?.ticket ?? th?.req ?? th?.bug, m.sender, origin);
     if (ans.status === 'resolved') {
       await port.notify('回答', `已记录 ${ans.label} → ${ans.answer}${ans.note ? `（补充：${ans.note}）` : ''}`, origin);
       return;
@@ -260,6 +260,7 @@ async function handleMessage(m: IncomingMessage, th: ThreadRec | null): Promise<
     if (issue) {
       const t = (cmd as { ticket: string }).ticket;
       const pick = await port.chooseOption(t, `${issue}\n\n你想要哪一个？`, ['记为说明（不回退）', '确实要改需求（回退到澄清）'], origin);
+      if (pick === DROPPED) return;
       if (pick.startsWith('记为说明')) cmd = { kind: 'note', ticket: t, text: (cmd as { text: string }).text };
       else if (!pick.startsWith('确实')) {
         await port.notify(t, '已取消', origin);
@@ -338,6 +339,7 @@ async function handleMessage(m: IncomingMessage, th: ThreadRec | null): Promise<
           [DIAG, ...cands],
           origin,
         );
+        if (pick === DROPPED) return;
         if (pick === DIAG) cmd = { kind: 'run', text: m.text };
         else if (cands.includes(pick)) cmd = { kind: missingTicket.kind, ticket: pick, text: missingTicket.text };
         else {
@@ -357,6 +359,7 @@ async function handleMessage(m: IncomingMessage, th: ThreadRec | null): Promise<
             ['开一个新工单', '记为说明（不回退）', '取消'],
             origin,
           );
+          if (pick === DROPPED) return;
           if (pick.startsWith('开一个新工单')) cmd = { kind: 'new', requirement: am.text };
           else if (pick.startsWith('记为说明')) cmd = { kind: 'note', ticket: am.ticket, text: am.text };
           else {
@@ -370,7 +373,7 @@ async function handleMessage(m: IncomingMessage, th: ThreadRec | null): Promise<
       if (cmd.kind === 'answer') {
         const c = cmd;
         const composed = c.target ? `${c.target} ${c.text}` : c.text;
-        const r = port.tryAnswerByText(composed, true, th?.req ?? th?.bug, m.sender);
+        const r = port.tryAnswerByText(composed, true, th?.req ?? th?.bug, m.sender, origin);
         if (await reportAnswer(r, origin)) return;
         cmd = { kind: 'note', ticket: c.ticket ?? '', text: c.text }; // 卡片已过期 → 退化为说明
         if (!cmd.ticket) cmd = { kind: 'unknown', text: m.text };
@@ -387,6 +390,7 @@ async function handleMessage(m: IncomingMessage, th: ThreadRec | null): Promise<
           [`按 ${cmd.kind} 执行`, '记为说明（/note）', '取消'],
           origin,
         );
+        if (pick === DROPPED) return;
         if (pick.startsWith('记为说明')) cmd = { kind: 'note', ticket: t, text: m.text };
         else if (pick === '取消') {
           await port.notify(t, '已取消', origin);
@@ -396,7 +400,7 @@ async function handleMessage(m: IncomingMessage, th: ThreadRec | null): Promise<
 
       if (cmd.kind === 'unknown') {
         // 没听懂但有待答卡片 → 当作自由文本答案（人的话不该被丢掉）
-        if (await reportAnswer(port.tryAnswerByText(m.text, true, th?.ticket ?? th?.req ?? th?.bug, m.sender), origin)) return;
+        if (await reportAnswer(port.tryAnswerByText(m.text, true, th?.ticket ?? th?.req ?? th?.bug, m.sender, origin), origin)) return;
         if (!m.mentioned && !th) return; // 没 @ 又没听懂：安静退出（话题里除外，见上）
       }
     }
@@ -543,6 +547,7 @@ await announceInterruptedTickets(ctx);
 onEvent(reqEventListener(ctx));
 port.onBugAction = (value, note, actor, source) => handleBugCard(ctx, value, note, actor, source);
 port.onEscalateAction = (value, operator, source) => handleOutputEscalation(ctx, value, operator, source);
+port.onReqFeedbackAction = (value, note, operator, source) => handleReqFeedbackCard(ctx, value, note, operator, source);
 onEvent(event => { void onBugTicketEvent(ctx, event).catch((error: Error) => log(`Bug工单回推失败：${error.message}`)); });
 await recoverBugs(ctx);
 startBugTicker(ctx);

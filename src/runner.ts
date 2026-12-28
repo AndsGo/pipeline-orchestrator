@@ -9,6 +9,7 @@ import { wireSchema } from './schema.js';
 import type { Envelope, Stage } from './types.js';
 import { claudeRoleSettings } from './engine/claudeRoles.js';
 import { cliVersion } from './engine/identity.js';
+import { parseClaudeProgressLine, type ProgressEvent } from './progress.js';
 
 export interface RunOutcome { envelope: Envelope; rawStdout: string; }
 export interface TextRunOpts {
@@ -25,6 +26,8 @@ export interface TextRunOpts {
   claudeRolePolicy?: boolean;
   /** Capability probe only: forbid parent file reads while its child may read. */
   independentChildProbe?: boolean;
+  /** Optional real-time sanitized progress event callback. */
+  onProgress?: (event: ProgressEvent) => void;
 }
 export interface ClaudeJsonOpts extends TextRunOpts { schema: object; mcpConfigFile?: string; }
 /** Only names are persisted, never credential values. */
@@ -92,7 +95,20 @@ async function execute(opts: TextRunOpts & { schema?: object; mcpConfigFile?: st
       ...(opts.pluginDir ? ['--plugin-dir', opts.pluginDir] : []),
       ...(opts.resumeSessionId ? ['--resume', opts.resumeSessionId] : [])];
     const cmd = argv.map(shq).join(' ') + (schemaFile ? ' --json-schema "$(cat ' + shq(schemaFile) + ')"' : '');
-    const result = await runProcess('bash', ['-c', cmd], { cwd: opts.cwd, stdin: opts.prompt, timeoutMs: opts.timeoutMs ?? 3 * 60 * 60 * 1000, env });
+    const result = await runProcess('bash', ['-c', cmd], {
+      cwd: opts.cwd,
+      stdin: opts.prompt,
+      timeoutMs: opts.timeoutMs ?? 3 * 60 * 60 * 1000,
+      env,
+      ...(opts.onProgress
+        ? {
+            onStdoutLine: (line) => {
+              const ev = parseClaudeProgressLine(line);
+              if (ev) opts.onProgress?.(ev);
+            },
+          }
+        : {}),
+    });
     if (result.code !== 0) {
       let envelope: Envelope | undefined;
       try { envelope = parseClaudeOutput(result.stdout); } catch { /* no valid reported usage */ }

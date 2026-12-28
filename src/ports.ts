@@ -59,7 +59,7 @@ export interface InteractionPort {
   askQuestions(ticket: string, questions: OpenQuestion[]): Promise<Answer[]>;
   /** 人工卡点：通过/驳回 + 说明。detail 为从工件提取的决策材料（AC 清单/任务拆分） */
   confirmGate(ticket: string, gate: string, summary: string, concerns: string[], detail?: string, opts?: GateOutputOptions): Promise<GateDecision>;
-  sendOutput?(draft: OutputDraft, to?: ChatRef, resolution?: OutputResolution): Promise<string | undefined>;
+  sendOutput?(draft: OutputDraft, to?: ChatRef, resolution?: OutputResolution, opts?: { replaceMessageId?: string }): Promise<string | undefined>;
   updateOutputSheet?(messageId: string, sheetUrl: string, sheetNote?: string, to?: ChatRef): Promise<boolean>;
   /** 单向通知 */
   notify(ticket: string, message: string): Promise<void>;

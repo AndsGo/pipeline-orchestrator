@@ -2,6 +2,7 @@ import type { OpenQuestion } from '../types.js';
 import { GATE_CN } from '../voice.js';
 import { hasExpandableOutput, renderOutput, type OutputRecord } from '../output/records.js';
 import type { OutputLevel } from '../output/configuration.js';
+import { formatProgressBody, type ProgressSnapshot } from '../progress.js';
 
 /**
  * 飞书互动卡片构建器（纯函数，可单测）。
@@ -10,7 +11,7 @@ import type { OutputLevel } from '../output/configuration.js';
  */
 
 export interface CardAction {
-  kind: 'answer' | 'gate' | 'output' | 'bug' | 'escalate';
+  kind: 'answer' | 'gate' | 'output' | 'bug' | 'escalate' | 'req-feedback';
   key: string;
   answer?: string;
   decision?: 'approve' | 'reject';
@@ -229,6 +230,12 @@ export function resultCard(title: string, body: string, footer?: string, templat
   return { config: { wide_screen_mode: true }, header: header(title, template), elements };
 }
 
+/** 流式进度卡片：执行过程中单卡原位更新，完成后直接替换为正式结果卡片（不含 @提问人） */
+export function progressCard(snapshot: ProgressSnapshot): Record<string, unknown> {
+  const { bodyMd, footer } = formatProgressBody(snapshot);
+  return resultCard(snapshot.heading, bodyMd, footer, 'blue');
+}
+
 function outputHeaderColor(record: OutputRecord): 'turquoise' | 'orange' {
   if (record.stage !== 'answer') return 'turquoise';
   if (!record.summary.trim()) return 'orange';
@@ -322,6 +329,71 @@ export function chooseCard(ticket: string, question: string, options: string[], 
         ),
       },
     ],
+  };
+}
+
+export interface ReqDeliveryCardInput {
+  id: string;
+  title: string;
+  requester: string;
+  assignee?: string;
+  assigneeName?: string;
+  deliveryNote?: string;
+  expected?: string;
+  acceptance?: string;
+}
+
+export function formatReqDeliveryBody(input: ReqDeliveryCardInput): string {
+  const mention = isFeishuUserOpenId(input.requester) ? `${atCard(input.requester)} ` : '';
+  const lines: string[] = [`${mention}你提出的需求 **${input.id}「${input.title}」** 已完成开发并交付！`];
+  if (input.deliveryNote?.trim()) {
+    lines.push(`**本次交付说明**\n${input.deliveryNote.trim()}`);
+  } else if (input.expected?.trim()) {
+    lines.push(`**实现效果**\n${input.expected.trim()}`);
+  }
+  if (input.acceptance?.trim()) {
+    lines.push(`**当初约定的验收口径**\n${input.acceptance.trim()}`);
+  }
+  const rawAssignee = input.assignee?.trim() ?? '';
+  const assigneeLabel = input.assigneeName?.trim() || rawAssignee;
+  if (assigneeLabel) {
+    const who = isFeishuUserOpenId(rawAssignee)
+      ? `${atCard(rawAssignee)}${input.assigneeName?.trim() ? `（${input.assigneeName.trim()}）` : ''}`
+      : assigneeLabel;
+    lines.push(`处理人：${who}`);
+  }
+  return lines.join('\n\n');
+}
+
+/** 需求外部执行完成后的交付回访卡片（投递回原需求话题 @提出人，支持一键确认验收或退回跟进） */
+export function reqDeliveryCard(input: ReqDeliveryCardInput): Record<string, unknown> {
+  return {
+    config: { wide_screen_mode: true },
+    header: header(`🎉 需求已交付 · ${input.id}`, 'green'),
+    elements: [
+      md(formatReqDeliveryBody(input)),
+      {
+        tag: 'action',
+        actions: [
+          button('✅ 验证通过', 'primary', { kind: 'req-feedback', key: input.id, answer: 'pass' }),
+          button('❓ 效果不符 / 有疑问', 'default', { kind: 'req-feedback', key: input.id, answer: 'issue' }),
+        ],
+      },
+      typeHint('如效果与预期不符，点击「效果不符」后直接在本话题 @我 补充现象，将自动退回「开发中」并通知处理人跟进'),
+    ],
+  };
+}
+
+export function reqDeliveryResolvedCard(id: string, bodyMd: string, passed: boolean, note?: string): Record<string, unknown> {
+  const verdict = passed
+    ? '验收回访：**✅ 提出人已确认验证通过**'
+    : '验收回访：**❓ 提出人反馈效果不符，需求已退回「开发中」继续跟进**';
+  const parts = [bodyMd, '---', verdict];
+  if (note?.trim()) parts.push(`补充说明：${note.trim()}`);
+  return {
+    config: { wide_screen_mode: true },
+    header: header(passed ? `✅ 需求已验收闭环 · ${id}` : `🔄 需求待继续跟进 · ${id}`, passed ? 'green' : 'orange'),
+    elements: [md(parts.join('\n\n'))],
   };
 }
 

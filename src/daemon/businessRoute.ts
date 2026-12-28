@@ -274,7 +274,11 @@ export async function handleOutputEscalation(
     const optionLabels = [...remaining.map(o => o.label), '取消'];
     void (async () => {
       try {
-        const picked = await ctx.port.chooseOption('转产品需求', questionMd, optionLabels, originRef, { allowed: [operator] });
+        const picked = await ctx.port.chooseOption('转产品需求', questionMd, optionLabels, originRef, {
+          allowed: [operator],
+          label: '方案选择',
+          dedupeKey: `escalate:${record.id}:${operator}`,
+        });
         const chosen = remaining.find(o => o.label === picked);
         if (!chosen) return;
         markOutputReqOptionEscalated(record.id, chosen.label);

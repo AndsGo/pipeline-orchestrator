@@ -9,6 +9,7 @@ import {
   KB_SCOPES,
   NODE_FIELDS,
   NODE_TABLE,
+  REQ_STATUS_OPTIONS,
   TICKET_FIELDS,
   TICKET_TABLE,
   nodeLinkField,
@@ -18,9 +19,39 @@ import {
 /** 多维表格的文本字段读回来可能是富文本片段数组 */
 function textOf(v: unknown): string {
   if (typeof v === 'string') return v;
-  if (Array.isArray(v)) return v.map((x) => (typeof x === 'string' ? x : String((x as { text?: string }).text ?? ''))).join('');
+  if (Array.isArray(v)) return v.map((x) => (typeof x === 'string' ? x : String((x as { text?: string; name?: string }).text ?? (x as { name?: string }).name ?? ''))).join('');
   if (v && typeof v === 'object' && 'text' in (v as object)) return String((v as { text?: string }).text ?? '');
+  if (v && typeof v === 'object' && 'name' in (v as object)) return String((v as { name?: string }).name ?? '');
   return v == null ? '' : String(v);
+}
+
+/** 多维表格「人员」列（type=11）或兼容旧文本列解析出第一个人员的 open_id 与姓名 */
+function personOf(v: unknown): { id: string; name?: string } | null {
+  if (Array.isArray(v)) {
+    for (const item of v) {
+      if (item && typeof item === 'object' && 'id' in (item as object)) {
+        const id = String((item as { id?: unknown }).id ?? '').trim();
+        const name = typeof (item as { name?: unknown }).name === 'string' ? (item as { name: string }).name.trim() || undefined : undefined;
+        if (id) return { id, name };
+      }
+      if (typeof item === 'string' && item.trim()) return { id: item.trim() };
+    }
+    return null;
+  }
+  if (typeof v === 'string' && v.trim()) return { id: v.trim() };
+  return null;
+}
+
+export interface BitableReqRemoteRow {
+  recordId: string;
+  id: string;
+  status?: string;
+  assigneeId?: string;
+  assigneeName?: string;
+  hasAssigneeColumn: boolean;
+  deliveryNote?: string;
+  hasDeliveryNoteColumn: boolean;
+  note?: string;
 }
 
 function linkOf(v: unknown): string | undefined {
@@ -30,10 +61,12 @@ function linkOf(v: unknown): string | undefined {
 
 const indexFile = (): string => path.join(dataDir(), 'bitable-index.json');
 
-// projectReq 每次新建 Board；锁和记录缓存必须跨实例共享。
+// projectReq 每次新建 Board；锁、记录缓存与字段类型探测结果必须跨实例共享。
 const reqWrites = new Map<string, Promise<boolean>>();
 const reqRecords = new Map<string, string>();
 const uncertainReqCreates = new Set<string>();
+const reqFieldSchemas = new Map<string, Promise<Map<string, { id: string; type: number }>>>();
+const REQ_PERSON_COLUMNS = ['提出人', '处理人'] as const;
 
 export interface BitableCfg {
   appToken: string;
@@ -328,6 +361,221 @@ export class BitableBoard {
       .filter((t) => t.term);
   }
 
+  /**
+   * 确保需求池表的「提出人」「处理人」人员列（type=11）、「交付说明」文本列（type=1）存在，且「状态」单选列含「开发中」选项。
+   */
+  async upgradeReqPersonColumns(opts?: { recreateIfUpdateBlocked?: boolean }): Promise<Map<string, { id: string; type: number }>> {
+    if (!this.cfg.reqTableId) return new Map();
+    const tableId = this.cfg.reqTableId;
+    const cacheKey = `${this.cfg.appToken}:${tableId}`;
+    const fieldApi = (this.client.bitable as unknown as {
+      appTableField?: {
+        list?: (req: unknown) => Promise<{ code?: number; data?: { items?: Array<{ field_id?: string; field_name?: string; type?: number; property?: Record<string, unknown> }> } }>;
+        create?: (req: unknown) => Promise<{ code?: number; data?: { field?: { field_id?: string; type?: number } } }>;
+        update?: (req: unknown) => Promise<{ code?: number; data?: { field?: { field_id?: string; type?: number } } }>;
+        delete?: (req: unknown) => Promise<{ code?: number }>;
+      };
+    })?.appTableField;
+    if (!fieldApi?.list) {
+      return new Map<string, { id: string; type: number }>([
+        ...REQ_PERSON_COLUMNS.map((name) => [name, { id: name, type: 11 }] as const),
+        ['交付说明', { id: '交付说明', type: 1 }],
+      ]);
+    }
+    const run = async (): Promise<Map<string, { id: string; type: number }>> => {
+      const listed = await fieldApi.list!({ path: { app_token: this.cfg.appToken, table_id: tableId }, params: { page_size: 100 } });
+      const map = new Map<string, { id: string; type: number }>();
+      let statusField: { field_id: string; options: Array<{ id?: string; name: string; color?: number }> } | null = null;
+      for (const it of listed?.data?.items ?? []) {
+        if (it.field_name && it.field_id && typeof it.type === 'number') {
+          map.set(it.field_name, { id: it.field_id, type: it.type });
+          if (it.field_name === '状态' && it.type === 3) {
+            const rawOpts = Array.isArray(it.property?.options) ? (it.property!.options as Array<{ id?: string; name?: string; color?: number }>) : [];
+            statusField = {
+              field_id: it.field_id,
+              options: rawOpts.filter((o): o is { id?: string; name: string; color?: number } => typeof o?.name === 'string'),
+            };
+          }
+        }
+      }
+      // 补齐「状态」单选列中缺失的新状态选项（如「开发中」），保留已有选项的 id 与配色
+      if (statusField && fieldApi.update) {
+        const existingNames = new Set(statusField.options.map((o) => o.name));
+        const missing = REQ_STATUS_OPTIONS.filter((name) => !existingNames.has(name));
+        if (missing.length) {
+          const merged = [...statusField.options];
+          for (const name of missing) {
+            const anchorIdx = merged.findIndex((o) => o.name === '待排期');
+            if (name === '开发中' && anchorIdx >= 0) merged.splice(anchorIdx + 1, 0, { name });
+            else merged.push({ name });
+          }
+          try {
+            await fieldApi.update({
+              path: { app_token: this.cfg.appToken, table_id: tableId, field_id: statusField.field_id },
+              data: { field_name: '状态', type: 3, property: { options: merged } },
+            });
+          } catch {
+            /* 权限受限时写入新选项仍可能由多维表格自动扩展 */
+          }
+        }
+      }
+      // 补齐「交付说明」文本列
+      if (!map.has('交付说明') && fieldApi.create) {
+        try {
+          const created = await fieldApi.create({
+            path: { app_token: this.cfg.appToken, table_id: tableId },
+            data: { field_name: '交付说明', type: 1 },
+          });
+          const fid = created?.data?.field?.field_id;
+          if (created?.code === 0 && fid) map.set('交付说明', { id: fid, type: 1 });
+        } catch {
+          /* ignore */
+        }
+      }
+      for (const col of REQ_PERSON_COLUMNS) {
+        const cur = map.get(col);
+        if (!cur) {
+          if (fieldApi.create) {
+            try {
+              const created = await fieldApi.create({
+                path: { app_token: this.cfg.appToken, table_id: tableId },
+                data: { field_name: col, type: 11, property: { multiple: false } },
+              });
+              const fid = created?.data?.field?.field_id;
+              if (created?.code === 0 && fid) map.set(col, { id: fid, type: 11 });
+            } catch {
+              /* 权限不足建列失败时保持缺省，写入阶段自动剥离该列避免整行报错 */
+            }
+          }
+          continue;
+        }
+        if (cur.type !== 11 && fieldApi.update) {
+          let upgraded = false;
+          try {
+            const up = await fieldApi.update({
+              path: { app_token: this.cfg.appToken, table_id: tableId, field_id: cur.id },
+              data: { field_name: col, type: 11, property: { multiple: false } },
+            });
+            if (up?.code === 0) {
+              map.set(col, { id: cur.id, type: 11 });
+              upgraded = true;
+            }
+          } catch {
+            /* ignore and optionally recreate below */
+          }
+          if (!upgraded && opts?.recreateIfUpdateBlocked && fieldApi.delete && fieldApi.create) {
+            const del = await fieldApi.delete({ path: { app_token: this.cfg.appToken, table_id: tableId, field_id: cur.id } });
+            if (del?.code === 0) {
+              const created = await fieldApi.create({
+                path: { app_token: this.cfg.appToken, table_id: tableId },
+                data: { field_name: col, type: 11, property: { multiple: false } },
+              });
+              const fid = created?.data?.field?.field_id;
+              if (created?.code === 0 && fid) map.set(col, { id: fid, type: 11 });
+            }
+          }
+        }
+      }
+      return map;
+    };
+    if (opts?.recreateIfUpdateBlocked) {
+      const p = run();
+      reqFieldSchemas.set(cacheKey, p);
+      return p;
+    }
+    let cached = reqFieldSchemas.get(cacheKey);
+    if (!cached) {
+      cached = run().catch((err) => {
+        reqFieldSchemas.delete(cacheKey);
+        throw err;
+      });
+      reqFieldSchemas.set(cacheKey, cached);
+    }
+    return cached;
+  }
+
+  private normalizeReqPersonFields(fields: Record<string, unknown>, schema: Map<string, { id: string; type: number }>): Record<string, unknown> {
+    const out: Record<string, unknown> = { ...fields };
+    if ('交付说明' in out && !schema.has('交付说明')) {
+      delete out['交付说明'];
+    }
+    for (const col of REQ_PERSON_COLUMNS) {
+      if (!(col in out)) continue;
+      const meta = schema.get(col);
+      if (!meta) {
+        delete out[col];
+        continue;
+      }
+      const val = out[col];
+      if (meta.type === 1) {
+        if (Array.isArray(val)) out[col] = val.map((x) => (x as { id?: string })?.id ?? '').filter(Boolean).join('、');
+        else if (val === null) out[col] = '';
+      }
+    }
+    return out;
+  }
+
+  /** 判断某条需求当前是否有正在飞往多维表格的写入请求（供反向轮询跳过在途写） */
+  hasPendingReqWrite(id: string): boolean {
+    if (!this.cfg.reqTableId) return false;
+    return reqWrites.has(JSON.stringify([this.cfg.appToken, this.cfg.reqTableId, id]));
+  }
+
+  /** 读取多维表格「需求池」全量记录（供反向同步状态、处理人与交付说明） */
+  async listReqRows(): Promise<BitableReqRemoteRow[]> {
+    if (!this.cfg.reqTableId) return [];
+    const tableId = this.cfg.reqTableId;
+    let schema: Map<string, { id: string; type: number }>;
+    try {
+      schema = await this.upgradeReqPersonColumns();
+    } catch {
+      schema = new Map<string, { id: string; type: number }>([
+        ...REQ_PERSON_COLUMNS.map((name) => [name, { id: name, type: 11 }] as const),
+        ['交付说明', { id: '交付说明', type: 1 }],
+      ]);
+    }
+    const hasAssigneeColumn = schema.has('处理人');
+    const hasDeliveryNoteColumn = schema.has('交付说明');
+    const rows: BitableReqRemoteRow[] = [];
+    let pageToken: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const res = (await this.client.bitable.appTableRecord.list({
+        path: { app_token: this.cfg.appToken, table_id: tableId },
+        params: { page_size: 500, user_id_type: 'open_id', ...(pageToken ? { page_token: pageToken } : {}) },
+      })) as {
+        code?: number;
+        data?: { items?: Array<{ record_id?: string; fields?: Record<string, unknown> }>; has_more?: boolean; page_token?: string };
+      };
+      if (res?.code !== undefined && res.code !== 0) {
+        throw new Error(`读取需求池多维表格失败：${res.code}`);
+      }
+      for (const it of res?.data?.items ?? []) {
+        const f = it.fields ?? {};
+        const id = textOf(f['需求号']).trim();
+        if (!id || !it.record_id) continue;
+        reqRecords.set(JSON.stringify([this.cfg.appToken, tableId, id]), it.record_id);
+        const status = textOf(f['状态']).trim() || undefined;
+        const assignee = personOf(f['处理人']);
+        const deliveryNote = f['交付说明'] !== undefined ? textOf(f['交付说明']).trim() : undefined;
+        const note = f['备注'] !== undefined ? textOf(f['备注']).trim() : undefined;
+        rows.push({
+          recordId: it.record_id,
+          id,
+          status,
+          assigneeId: assignee?.id,
+          assigneeName: assignee?.name,
+          hasAssigneeColumn,
+          deliveryNote,
+          hasDeliveryNoteColumn,
+          note,
+        });
+      }
+      if (!res?.data?.has_more || !res.data.page_token) break;
+      pageToken = res.data.page_token;
+    }
+    return rows;
+  }
+
   /** 需求行 upsert（按需求号）。未配需求池表返回 false */
   async upsertReq(id: string, fields: Record<string, unknown>): Promise<boolean> {
     if (!this.cfg.reqTableId) return false;
@@ -339,8 +587,15 @@ export class BitableBoard {
     finally { if (reqWrites.get(key) === next) reqWrites.delete(key); }
   }
 
-  private async writeReq(key: string, id: string, fields: Record<string, unknown>): Promise<boolean> {
+  private async writeReq(key: string, id: string, rawFields: Record<string, unknown>): Promise<boolean> {
     const tableId = this.cfg.reqTableId!;
+    let schema: Map<string, { id: string; type: number }>;
+    try {
+      schema = await this.upgradeReqPersonColumns();
+    } catch {
+      schema = new Map(REQ_PERSON_COLUMNS.map((name) => [name, { id: name, type: 11 }]));
+    }
+    const fields = this.normalizeReqPersonFields(rawFields, schema);
     let existing = reqRecords.get(key);
     if (!existing) {
       const res = await this.client.bitable.appTableRecord.search({
@@ -357,6 +612,7 @@ export class BitableBoard {
     if (existing) {
       const res = await this.client.bitable.appTableRecord.update({
         path: { app_token: this.cfg.appToken, table_id: tableId, record_id: existing },
+        params: { user_id_type: 'open_id' },
         data: { fields: fields as Record<string, never> },
       });
       if (res.code !== 0) throw new Error(`需求更新失败，保留记录 ID，不新建：${res.code}`);
@@ -366,6 +622,7 @@ export class BitableBoard {
       uncertainReqCreates.add(key);
       const res = await this.client.bitable.appTableRecord.create({
         path: { app_token: this.cfg.appToken, table_id: tableId },
+        params: { user_id_type: 'open_id' },
         data: { fields: fields as Record<string, never> },
       });
       if (res.code !== 0 || !res.data?.record?.record_id) throw new Error(`需求创建未确认成功：${res.code ?? '响应不完整'}`);

@@ -176,7 +176,11 @@ export async function handleBug(ctx: DaemonContext, text: string, actor: string,
   const mentioned = mentionedProject(ctx.projects, text);
   let project = explicit ?? (mentioned?.exact ? mentioned.project : null) ?? ctx.projects.find(item => item.chatId === chatId) ?? (ctx.projects.length === 1 ? ctx.projects[0] : undefined);
   if (!project) {
-    const selected = await ctx.port.chooseOption('Bug', '这个问题属于哪个项目？', ctx.projects.map(item => item.alias), chat, { allowed: [actor] });
+    const selected = await ctx.port.chooseOption('Bug', '这个问题属于哪个项目？', ctx.projects.map(item => item.alias), chat, {
+      allowed: [actor],
+      label: '项目选择',
+      dedupeKey: `bug-project:${chatId ?? ''}:${rootId ?? ''}:${actor}`,
+    });
     project = ctx.projects.find(item => item.alias === selected);
   }
   if (!project) return;

@@ -10,7 +10,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dataDir } from '../paths.js';
 import { setPaused } from '../pause.js';
-import { listReqs, readReq, REQ_RE } from '../requirements.js';
+import { listReqs, readReq, REQ_RE, saveReq, type ReqStatus } from '../requirements.js';
+import { REQ_STATUS_OPTIONS } from '../bitable/schema.js';
+import { projectReq } from '../bitable/reqSync.js';
 import {
   buildOverview,
   readDoc,
@@ -387,11 +389,45 @@ async function api(req: http.IncomingMessage, res: Res, url: URL): Promise<void>
 
   if (p === '/api/reqs' && method === 'GET') return json(res, 200, listReqs());
   m = /^\/api\/reqs\/([^/]+)$/.exec(p);
-  if (m && method === 'GET') {
-    const id = decodeURIComponent(m[1]);
+  if (m) {
+    let id: string;
+    try { id = decodeURIComponent(m[1]); } catch { return json(res, 400, { error: '需求号不合法' }); }
     if (!REQ_RE.test(id)) return json(res, 400, { error: '需求号不合法' });
     const r = readReq(id);
-    return r ? json(res, 200, r) : json(res, 404, { error: '无此需求' });
+    if (!r) return json(res, 404, { error: '无此需求' });
+    if (method === 'GET') return json(res, 200, r);
+    if (method === 'PUT' || method === 'PATCH') {
+      const b = (await readBody(req)) as { assignee?: unknown; status?: unknown; deliveryNote?: unknown };
+      if (!b || typeof b !== 'object') return json(res, 400, { error: '请求格式不合法' });
+      const patch: Partial<typeof r> = {};
+      if ('assignee' in b) {
+        if (typeof b.assignee !== 'string' && b.assignee !== null) return json(res, 400, { error: '处理人格式不合法' });
+        patch.assignee = b.assignee === null ? '' : b.assignee.trim();
+      }
+      if ('deliveryNote' in b) {
+        if (typeof b.deliveryNote !== 'string' && b.deliveryNote !== null) return json(res, 400, { error: '交付说明格式不合法' });
+        patch.deliveryNote = b.deliveryNote === null ? '' : b.deliveryNote.trim();
+      }
+      if ('status' in b && b.status !== undefined) {
+        if (typeof b.status !== 'string' || !REQ_STATUS_OPTIONS.includes(b.status)) {
+          return json(res, 400, { error: '状态取值不合法' });
+        }
+        const nextStatus = b.status as ReqStatus;
+        patch.status = nextStatus;
+        if (nextStatus === '已交付' && r.status !== '已交付') {
+          patch.deliveredAt = new Date().toISOString();
+          patch.deliveryPendingSince = '0';
+        } else if (r.status === '已交付' && nextStatus !== '已交付') {
+          patch.deliveryNotifiedAt = undefined;
+          patch.deliveryPendingSince = undefined;
+          patch.verificationStatus = undefined;
+        }
+      }
+      const updated = saveReq({ ...r, ...patch });
+      void projectReq(updated).catch((err: Error) => log(`需求池投影失败（${id}）：${err.message.slice(0, 160)}`));
+      return json(res, 200, updated);
+    }
+    return json(res, 405, { error: 'method' });
   }
 
   if (p === '/api/docs' && method === 'GET') {

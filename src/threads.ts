@@ -186,11 +186,14 @@ export function sessionFresh(rec: ThreadRec, now = Date.now()): boolean {
 export const BRIEF_ROUNDS = 12;
 const BRIEF_COMMAND_CAP = 200;
 const BRIEF_OUTPUT_CAP = 400;
+const BRIEF_SUMMARY_CAP = 400;
+const BRIEF_EVIDENCE_CAP = 700;
+const BRIEF_HANDOFF_CAP = 1200;
 /** 会话按提示词约定在结尾写的「用到的工具：…」行——不管在输出多后面都要留住，重开的会话靠它知道接口/脚本 */
 const TOOLS_LINE = /^\s*[-*]?\s*\**用到的工具\**[:：].*/gm;
 const STRUCTURED_FENCE = /```(?:output-result|json)[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*(?=\r?\n|$)/g;
 
-/** 若输出含结构化 output-result JSON，优先提取业务摘要与 internalHandoff 交接锚点，避免被前置思考过程挤掉 */
+/** 若输出含结构化 output-result JSON，优先提取业务摘要、已核实依据与完整 internalHandoff 交接锚点，避免被前置思考过程挤掉或半路腰斩 */
 function extractStructuredDigest(output: string): string | null {
   const trimmed = output.trim();
   const matches = [...trimmed.matchAll(STRUCTURED_FENCE)];
@@ -199,17 +202,21 @@ function extractStructuredDigest(output: string): string | null {
   try {
     const obj = JSON.parse(raw) as Record<string, unknown>;
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
-    const summary = typeof obj.summary === 'string' && obj.summary.trim() ? obj.summary.trim().slice(0, BRIEF_OUTPUT_CAP) : '';
+    const summary = typeof obj.summary === 'string' && obj.summary.trim() ? obj.summary.trim().slice(0, BRIEF_SUMMARY_CAP) : '';
+    const evItems = Array.isArray(obj.evidence)
+      ? obj.evidence.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+      : [];
+    const evidence = evItems.length ? `已核实依据：${evItems.join('；').slice(0, BRIEF_EVIDENCE_CAP)}` : '';
     const rawHandoff = typeof obj.internalHandoff === 'string'
       ? obj.internalHandoff.trim()
       : obj.internalHandoff !== undefined && obj.internalHandoff !== null
         ? JSON.stringify(obj.internalHandoff)
         : '';
     const handoff = rawHandoff
-      ? `交接锚点：${rawHandoff.slice(0, BRIEF_OUTPUT_CAP)}`
+      ? `交接锚点：${rawHandoff.slice(0, BRIEF_HANDOFF_CAP)}`
       : '';
-    if (!summary && !handoff) return null;
-    return [summary, handoff].filter(Boolean).join('\n');
+    if (!summary && !evidence && !handoff) return null;
+    return [summary, evidence, handoff].filter(Boolean).join('\n');
   } catch {
     return null;
   }
@@ -238,7 +245,7 @@ export function expiredSessionBrief(rec: ThreadRec): string | null {
   const lines = rounds.map((r, i) => `[${i + 1}/${rounds.length}] 用户：${r.command}\n→ ${r.output}`);
   return [
     `（这个话题此前有一段对话，会话已到期重开。原任务：${(rec.run.origin ?? rec.run.command).slice(0, 200)}`,
-    `以下是最近 ${rounds.length} 轮的过程摘要（按时间顺序）；其中提到的接口、脚本、文件路径在本会话同样可用，直接接着用，不要说「环境里没有」：`,
+    `以下是最近 ${rounds.length} 轮的过程摘要（按时间顺序）；其中提到的接口、脚本、文件路径在本会话同样可用，直接接着用，不要说「环境里没有」。若前轮「已核实依据」已给出确切代码行号或库表事实，请直接沿用；除非实查最新代码或库表发现确切相反证据，不要仅凭猜测或无关旧开关推翻前轮结论：`,
     ...lines,
     '）',
   ].join('\n');

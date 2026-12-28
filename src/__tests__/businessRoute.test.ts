@@ -763,13 +763,51 @@ describe('Business-first deterministic /run routing, escalation, and image fallb
       draftRequirementFromChat: vi.fn(async () => null),
     };
 
-    // 1. Main-chat /run: transitional receipt must NOT @, final card MUST @requester, disk record MUST stay clean
+    // 1. Main-chat /run: with streaming progress card enabled, fast runs skip the old static receipt and deliver 1 card with @requester
     await handleRunCommand(ctx, { kind: 'run', project: 'odoo-product', text: '排查 ALJ010476 下架同步情况' }, 'ou_asker_001', 'oc_biz');
+    expect(sentMessages).toHaveLength(1);
+    expect(sentMessages[0].msg_type).toBe('interactive');
+    expect(sentMessages[0].content).toContain('<at id=ou_asker_001></at> 会自动同步下架，无需手工干预。');
+
+    // When progress card is explicitly disabled, transitional static receipt must NOT @requester
+    sentMessages.length = 0;
+    runText.mockResolvedValueOnce({
+      text: [
+        '```output-result',
+        JSON.stringify({
+          headline: 'ALJ010476下架核查',
+          summary: '会自动同步下架，无需手工干预。',
+          detail: '核查明细。',
+          risks: [],
+          actions: [],
+          evidence: [],
+        }),
+        '```',
+      ].join('\n'),
+      costUsd: 0.02,
+      costStatus: 'reported',
+      turns: 1,
+      isError: false,
+      sessionId: 'sess_at_off',
+      execution: {
+        profile: { cli: 'claude', modelSource: 'orchestrator' },
+        command: 'claude',
+        model: 'sonnet',
+        source: 'default',
+        configRevision: 1,
+      },
+    });
+    const prevProgressFlag = process.env.PIPELINE_PROGRESS_CARD;
+    process.env.PIPELINE_PROGRESS_CARD = 'off';
+    try {
+      await handleRunCommand(ctx, { kind: 'run', project: 'odoo-product', text: '排查 ALJ010476 下架同步情况' }, 'ou_asker_001', 'oc_biz');
+    } finally {
+      if (prevProgressFlag === undefined) delete process.env.PIPELINE_PROGRESS_CARD;
+      else process.env.PIPELINE_PROGRESS_CARD = prevProgressFlag;
+    }
     expect(sentMessages).toHaveLength(2);
-    // Transitional receipt
     expect(sentMessages[0].content).toContain('在 odoo-product 上执行');
     expect(sentMessages[0].content).not.toContain('ou_asker_001');
-    // Final interactive card
     expect(sentMessages[1].msg_type).toBe('interactive');
     expect(sentMessages[1].content).toContain('<at id=ou_asker_001></at> 会自动同步下架，无需手工干预。');
 
