@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-28
+
+面向非技术业务人员的「流式进度卡片体感提速、防轮转失忆、代码新鲜度防线、出件箱安全隔离与需求池多维表格闭环」升级：
+
+### 新增
+- **流式进度卡片（零刷屏体感提速）**（`src/progress.ts`、`src/engine/process.ts`、`src/runner.ts`、`src/engine/codex.ts`、`src/engine/opencode.ts`、`src/ports.ts`、`src/feishu/card.ts`、`src/feishu/port.ts`、`src/daemon/adhoc.ts`、`src/daemon/handlers/run.ts`、`src/console/playground.ts`、`web/app.js`、`web/style.css`）：跨 Claude / Codex / OpenCode 实时解析 JSONL 工具事件，严格脱敏（仅输出安全意图与脱敏文件名），1.2s 延迟显卡、2.5s 节流与 8s 心跳保活，完成后原位 `patch` 替换为最终结果卡或橙色异常卡，并在 `daemon.log` 记录发卡/刷新/原位替换统计；支持 `PIPELINE_PROGRESS_CARD=off` 开关与 Web 试聊沙箱动态进度卡。
+- **防轮转失忆（Rollover 结构化证据与交接锚点保鲜）**（`src/threads.ts`）：在保留普通纯文本 `400` 字符裁剪的同时，为结构化 `output-result` 拆出独立预算（摘要 `400`、已核实依据 `700`、交接锚点 `1200` 字符），并在跨会话交接提示词中强约束：无新相反实证不得推翻前序已核实结论。
+- **本地仓库代码新鲜度防线**（`src/repoFreshness.ts`、`src/daemon/adhoc.ts`）：每次非需求 `/run` 前执行只读 `git fetch --quiet --no-tags`（按仓库 10 分钟节流、4 秒超时、绝不触碰工作区与未提交改动，支持 `PIPELINE_REPO_FETCH=off`），发现落后远端分支时向会话注入落后提交数与 `git show origin/<branch>:<path>` 核对提示。
+- **出件箱安全白名单与临时探针目录隔离**（`src/outbox.ts`、`src/daemon/adhoc.ts`）：为每轮执行新增独立 `scratchDir` 承载 `.py/.sh/.sql` 临时探针脚本，出件箱执行扩展名与凭据安全拦截（拦截脚本与含凭据文件并静默销毁，不刷群）。
+- **需求池多维表格双向同步、交付反馈与 Web 控制台增强**（`src/bitable/client.ts`、`src/bitable/reqSync.ts`、`src/bitable/schema.ts`、`src/daemon/reqFlow.ts`、`src/requirements.ts`、`src/console/routes.ts`、`scripts/req-setup.ts`、`web/app.js`）：支持产品需求池多维表格字段扩展、交付后反馈闭环与控制台需求编辑/状态联动。
+
+### 变更与修复
+- **单测数据目录隔离修复**（`src/__tests__/feishu.test.ts`）：将测试运行期的 `PIPELINE_DATA_DIR` 隔离到临时目录，根除单测向生产 `data/outputs/` 写入伪造确认记录的污染问题。
+
 ## [0.10.1] — 2026-12-26
 
 跨平台（Linux / macOS / Windows）干净克隆环境与 Ubuntu CI 全绿加固补丁，并同步配套插件仓库 `pipeline-plugin` `v0.16.3` 主干：
