@@ -255,3 +255,21 @@ body.login form { background: var(--surface); border: 1px solid var(--line); bor
 .pg-input-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .75rem; align-items: end; }
 .pg-input-row textarea { resize: vertical; min-height: 2.8rem; max-height: 10rem; }
 @media (max-width: 800px) { .pg-shell { height: auto; } .pg-feed { max-height: 62vh; } }
+
+/* ---------- 效率与成本大盘（Analytics） ---------- */
+.an-seg { display: inline-flex; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; background: var(--surface); }
+.an-seg button { border: none; border-right: 1px solid var(--line); border-radius: 0; padding: .38rem .75rem; font-size: .85rem; }
+.an-seg button:last-child { border-right: none; }
+.an-seg button.on { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.an-chart { padding: 1rem 1rem .75rem; }
+.an-bars { display: flex; align-items: flex-end; gap: 4px; height: 11.5rem; overflow-x: auto; padding-top: .4rem; }
+.an-bar-col { flex: 1 0 12px; min-width: 10px; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: .2rem; }
+.an-bar-val { font-size: .68rem; color: var(--muted); min-height: .9rem; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.an-bar-track { flex: 1; width: 100%; display: flex; align-items: flex-end; justify-content: center; }
+.an-bar { width: min(26px, 78%); border-radius: 3px 3px 0 0; min-height: 2px; transition: height .2s ease; }
+.an-bar.accent { background: var(--accent); }
+.an-bar.good { background: var(--good); }
+.an-bar.warn { background: var(--warn); }
+.an-bar.bad { background: var(--bad); }
+.an-bar.empty { background: var(--surface-2); }
+.an-bar-lbl { font-size: .68rem; color: var(--muted); min-height: .95rem; line-height: 1; white-space: nowrap; }

@@ -41,6 +41,7 @@ import { readOutputConfiguration, writeOutputConfiguration, OutputConfigurationE
 import { listOutputRecords, readOutputRecord } from '../output/records.js';
 import { applyBugAction, BugConflictError, BugStoreError, createBug, listBugs, readBug, type BugAction, type BugRecord } from '../bugs.js';
 import { enqueueBugRequest, readBugRequest } from '../daemon/bugMailbox.js';
+import { buildAnalytics } from './analytics.js';
 import { getPlaygroundRuntime } from './playground.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -506,6 +507,13 @@ async function api(req: http.IncomingMessage, res: Res, url: URL): Promise<void>
   }
   if (p === '/api/playground/reset' && method === 'POST') {
     return json(res, 200, getPlaygroundRuntime(envFile, log).reset());
+  }
+
+  if (p === '/api/analytics' && method === 'GET') {
+    const rawDays = Number.parseInt(url.searchParams.get('days') ?? '7', 10);
+    const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.min(365, rawDays) : 7;
+    const project = url.searchParams.get('project')?.trim() || undefined;
+    return json(res, 200, buildAnalytics({ days, project, logFile: path.join(logsDir, 'daemon.log') }));
   }
 
   if (p === '/api/logs' && method === 'GET') {

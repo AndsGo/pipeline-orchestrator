@@ -144,6 +144,43 @@ describe('suggestShortcuts：高频慢查询离线聚类与快捷脚本草案推
       seconds: 5,
       isError: true,
     });
+    // 已固化定时播报与纯泛指短语应被过滤，不混入候选推荐
+    writeAdhocRecord({
+      at: '2026-12-28T09:10:00.000Z',
+      project: 'odoo-product',
+      command: '[定时播报 09:30] 店铺发品额度同步',
+      prompt: 'p',
+      output: commonOut('shop_publish_quota'),
+      costUsd: 0,
+      costStatus: 'reported',
+      turns: 1,
+      seconds: 4,
+      isError: false,
+    });
+    writeAdhocRecord({
+      at: '2026-12-28T09:20:00.000Z',
+      project: 'odoo-product',
+      command: '查下这个问题',
+      prompt: 'p',
+      output: commonOut('misc'),
+      costUsd: 0.5,
+      costStatus: 'reported',
+      turns: 12,
+      seconds: 120,
+      isError: false,
+    });
+    writeAdhocRecord({
+      at: '2026-12-28T09:25:00.000Z',
+      project: 'odoo-product',
+      command: '分析下这个问题',
+      prompt: 'p',
+      output: commonOut('misc'),
+      costUsd: 0.5,
+      costStatus: 'reported',
+      turns: 12,
+      seconds: 120,
+      isError: false,
+    });
     // 一次性问题不应上榜
     writeAdhocRecord({
       at: '2026-12-28T09:30:00.000Z',

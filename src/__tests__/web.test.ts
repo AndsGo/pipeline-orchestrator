@@ -100,4 +100,34 @@ describe('web 服务挂载', () => {
       deliveryPendingSince: '0',
     });
   });
+
+  it('控制台 GET /api/analytics 要求登录态并返回完整效率与成本大盘结构', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-analytics-'));
+    tmpDirs.push(dir);
+    vi.stubEnv('PIPELINE_DATA_DIR', dir);
+
+    const base = await serve({ CONSOLE_TOKEN: 'long-enough' });
+    expect((await fetch(`${base}/api/analytics`)).status).toBe(401);
+
+    const login = await fetch(`${base}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'long-enough' }),
+    });
+    const cookie = login.headers.get('set-cookie')?.split(';')[0] ?? '';
+
+    const res = await fetch(`${base}/api/analytics?days=30&project=odoo-product`, { headers: { cookie } });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({
+      days: 30,
+      project: 'odoo-product',
+      availableProjects: [],
+    });
+    expect(body.daily).toHaveLength(30);
+    expect(body.summary).toHaveProperty('telemetry');
+    expect(body).toHaveProperty('byProject');
+    expect(body).toHaveProperty('topExpensiveRuns');
+    expect(body).toHaveProperty('shortcutCandidates');
+  });
 });

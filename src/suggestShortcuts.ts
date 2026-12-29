@@ -54,6 +54,7 @@ const DATE_ENTITY_RE = /\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b/g;
 const ID_ENTITY_RE = /\b\d{6,}\b/g;
 
 const META_ONLY_RE = /^(?:你是谁|你叫什么|测试(?:一下)?|test|ping|继续|ok|好的|谢谢)[?？。!！\s]*$/i;
+const SCHEDULED_BROADCAST_RE = /^\[定时播报/;
 
 const INTENT_STOP_WORDS = new Set([
   '帮我', '帮忙', '麻烦', '请问', '一下', '看看', '看下', '看一下', '查下', '查一下',
@@ -153,12 +154,15 @@ export function loadAdhocRuns(opts: {
     const ts = Date.parse(entry.at);
     if (!Number.isFinite(ts) || ts < minMs) continue;
     const own = stripQuote(entry.command).replace(NOISE_DIRECTIVE_RE, '').trim();
-    if (own.length < 4 || META_ONLY_RE.test(own)) continue;
+    if (own.length < 4 || META_ONLY_RE.test(own) || SCHEDULED_BROADCAST_RE.test(own)) continue;
+    if (!normalizeBusinessIntent(entry.command).tokens.length) continue;
     out.push(entry);
   }
 
   return out.sort((a, b) => b.at.localeCompare(a.at));
 }
+
+const FILLER_INTENT_RE = /(?:请?帮(?:我|忙)(?:看(?:一下|下)?|查(?:一下|下)?|分析(?:一下|下)?|排查(?:一下|下)?|定位(?:一下|下)?)?|怎么回事|什么原因|为什么|为何|能不能|有没有|可以吗|怎么办|请问|麻烦|谢谢|分析下|排查下|看一下|查一下|看看|看下|查下|一下|这个问题|那个问题|这个报错|那个报错|这个问题吗|问题)/g;
 
 /** 将具体实体编号/日期归一化为占位符，提取稳定意图关键词 */
 export function normalizeBusinessIntent(command: string): { normalized: string; tokens: string[] } {
@@ -170,7 +174,10 @@ export function normalizeBusinessIntent(command: string): { normalized: string; 
     .replace(/[\s,，。!！?？:：;；"'“”‘’()（）\[\]【】]+/g, ' ')
     .trim();
 
-  const withoutPlaceholders = stripped.replace(/<(?:CODE|DATE|ID)>/g, ' ').trim();
+  const withoutPlaceholders = stripped
+    .replace(/<(?:CODE|DATE|ID)>/g, ' ')
+    .replace(FILLER_INTENT_RE, ' ')
+    .trim();
   const tokens = [...new Set(
     keywords(withoutPlaceholders)
       .map((t) => t.toLowerCase().trim())
@@ -275,8 +282,9 @@ export function clusterAdhocRuns(
   const clusters: Cluster[] = [];
 
   for (const run of runs) {
+    if (SCHEDULED_BROADCAST_RE.test(stripQuote(run.command).trim())) continue;
     const { normalized, tokens } = normalizeBusinessIntent(run.command);
-    if (!tokens.length && normalized.length < 4) continue;
+    if (!tokens.length) continue;
 
     let best: Cluster | null = null;
     let bestScore = 0;

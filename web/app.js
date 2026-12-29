@@ -147,6 +147,140 @@
     }
   }
 
+  // ---------- 效率与成本大盘 ----------
+  function fmtSec(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    return s >= 120 ? `${(s / 60).toFixed(1)}m` : `${s}s`;
+  }
+  function barToneBySec(sec) {
+    if (!sec) return 'empty';
+    if (sec < 60) return 'good';
+    if (sec < 180) return 'warn';
+    return 'bad';
+  }
+  function shortDay(dateKey) {
+    return String(dateKey || '').slice(5);
+  }
+  async function analytics() {
+    const days = Number(pref.get('analyticsDays', 7)) || 7;
+    const project = String(pref.get('analyticsProject', '') || '');
+    const qs = new URLSearchParams({ days: String(days) });
+    if (project) qs.set('project', project);
+    const data = await api(`/api/analytics?${qs.toString()}`);
+    const s = data.summary;
+    const t = s.telemetry;
+    const daily = data.daily || [];
+    const maxCost = Math.max(...daily.map((d) => d.costUsd), 0.01);
+    const maxSec = Math.max(...daily.map((d) => d.avgSeconds), 1);
+    const showLabelEvery = daily.length > 35 ? Math.ceil(daily.length / 12) : daily.length > 16 ? 2 : 1;
+
+    const costBars = daily.map((d, i) => {
+      const h = d.costUsd > 0 ? Math.max(4, Math.round((d.costUsd / maxCost) * 100)) : 2;
+      const tip = `${d.date} · 成本 $${d.costUsd.toFixed(2)} · 交互 ${d.interactiveRuns} 次 · 快捷 ${d.shortcutRuns} 次 · 均耗时 ${d.avgSeconds}s`;
+      const lbl = i % showLabelEvery === 0 || i === daily.length - 1 ? shortDay(d.date) : '';
+      return `<div class="an-bar-col" title="${esc(tip)}">
+        <div class="an-bar-val">${d.costUsd > 0 && daily.length <= 16 ? `$${d.costUsd.toFixed(1)}` : ''}</div>
+        <div class="an-bar-track"><div class="an-bar ${d.costUsd > 0 ? 'accent' : 'empty'}" style="height:${h}%"></div></div>
+        <div class="an-bar-lbl">${esc(lbl)}</div>
+      </div>`;
+    }).join('');
+
+    const secBars = daily.map((d, i) => {
+      const h = d.avgSeconds > 0 ? Math.max(4, Math.round((d.avgSeconds / maxSec) * 100)) : 2;
+      const tip = `${d.date} · 均耗时 ${d.avgSeconds}s · P90 ${d.p90Seconds}s · 交互 ${d.interactiveRuns} 次`;
+      const lbl = i % showLabelEvery === 0 || i === daily.length - 1 ? shortDay(d.date) : '';
+      return `<div class="an-bar-col" title="${esc(tip)}">
+        <div class="an-bar-val">${d.avgSeconds > 0 && daily.length <= 16 ? `${d.avgSeconds}s` : ''}</div>
+        <div class="an-bar-track"><div class="an-bar ${barToneBySec(d.avgSeconds)}" style="height:${h}%"></div></div>
+        <div class="an-bar-lbl">${esc(lbl)}</div>
+      </div>`;
+    }).join('');
+
+    const projectOptions = ['<option value="">全部项目</option>']
+      .concat((data.availableProjects || []).map((p) => `<option value="${esc(p)}" ${p === project ? 'selected' : ''}>${esc(p)}</option>`))
+      .join('');
+
+    const projectRows = (data.byProject || []).map((r) => `<tr>
+      <td><b>${esc(r.project)}</b></td>
+      <td class="num">${r.totalRuns} <span class="muted small">(${r.interactiveRuns}·${r.shortcutRuns})</span></td>
+      <td class="num">${r.successRate.toFixed(1)}%${r.errorRuns ? ` <span class="pill bad">${r.errorRuns} 异常</span>` : ''}</td>
+      <td class="num">${fmtSec(r.avgSeconds)}</td>
+      <td class="num">${fmtSec(r.p90Seconds)}</td>
+      <td class="num">${r.avgTurns}</td>
+      <td class="num">$${r.totalCostUsd.toFixed(2)}</td>
+      <td class="num">$${r.avgCostUsd.toFixed(2)}</td>
+    </tr>`).join('') || '<tr><td colspan="8" class="muted">当前时间窗暂无执行记录</td></tr>';
+
+    const expensiveRows = (data.topExpensiveRuns || []).map((r) => {
+      const tags = [
+        r.isError ? pill('异常', 'bad') : '',
+        r.usedCaseMemory ? pill('案例命中', 'good') : '',
+        r.turns >= 40 ? pill('40+轮', 'warn') : '',
+      ].filter(Boolean).join(' ');
+      return `<tr>
+        <td class="muted small" style="white-space:nowrap">${esc(fmtTs(r.at))}</td>
+        <td>${esc(r.project)}</td>
+        <td><div class="clip">${esc(r.headline || r.command)}</div>${r.headline ? `<div class="muted small clip">${esc(r.command)}</div>` : ''}</td>
+        <td class="num">${fmtSec(r.seconds)}</td>
+        <td class="num">${r.turns}</td>
+        <td class="num">$${r.costUsd.toFixed(2)}</td>
+        <td>${tags || '<span class="muted small">—</span>'}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="7" class="muted">当前时间窗暂无交互执行记录</td></tr>';
+
+    const candidateCards = (data.shortcutCandidates || []).length
+      ? `<div class="cards">${data.shortcutCandidates.map((c) => `<div class="card">
+          <div class="row between"><h3>${esc(c.project)} / ${esc(c.label)}</h3>${pill(`${c.count} 次 · 可省 ${fmtSec(c.totalSeconds)}`, 'info')}</div>
+          <p class="muted small" style="margin:.4rem 0">均耗时 ${fmtSec(c.avgSeconds)} · 均轮次 ${c.avgTurns} · 总成本 $${c.totalCostUsd.toFixed(2)} · 建议模式 <code>${esc(c.suggestedMode)}</code></p>
+          ${c.verifiedHints?.length ? `<p class="small" style="margin:.3rem 0">已核实线索：${c.verifiedHints.map((h) => `<code>${esc(h)}</code>`).join('、')}</p>` : ''}
+          <details class="pg-csv"><summary>查看 <code>shortcuts.json</code> 草案</summary><pre style="margin-top:.5rem">${esc(JSON.stringify(c.draftConfig, null, 2))}</pre></details>
+        </div>`).join('')}</div>`
+      : '<div class="card muted">当前窗口暂无达到推荐门槛的高频慢查询候选（需要重复 ≥2 次且累计耗时 ≥120s）。</div>';
+
+    main.innerHTML = `
+      <div class="head">
+        <h1>业务效率与成本大盘</h1>
+        <div class="row" style="gap:.5rem">
+          <div class="an-seg">
+            ${[7, 14, 30, 90].map((d) => `<button type="button" data-days="${d}" class="${d === data.days ? 'on' : ''}">近 ${d} 天</button>`).join('')}
+          </div>
+          <select id="anProject" style="width:auto;min-width:9rem">${projectOptions}</select>
+          <button type="button" id="anRefresh">刷新</button>
+        </div>
+      </div>
+      <section class="sec"><h2>核心指标（更新于 ${esc(new Date(data.generatedAt).toLocaleTimeString('zh-CN', { hour12: false }))}）</h2>
+        <div class="tiles">
+          <div class="tile"><div class="k">总执行次数</div><div class="v">${s.totalRuns}</div><div class="s">交互 ${s.interactiveRuns} · 快捷 ${s.shortcutRuns}（占比 ${s.shortcutShare.toFixed(1)}%）</div></div>
+          <div class="tile"><div class="k">交付成功率</div><div class="v">${s.totalRuns ? `${s.successRate.toFixed(1)}%` : '–'}</div><div class="s">成功 ${s.succeededRuns} · 异常 ${s.errorRuns}</div></div>
+          <div class="tile"><div class="k">交互均耗时 / P90</div><div class="v">${s.interactiveRuns ? `${fmtSec(s.avgInteractiveSeconds)} / ${fmtSec(s.p90InteractiveSeconds)}` : '–'}</div><div class="s">P50 中位 ${s.interactiveRuns ? fmtSec(s.p50InteractiveSeconds) : '–'}</div></div>
+          <div class="tile"><div class="k">区间总成本</div><div class="v">$${s.totalCostUsd.toFixed(2)}</div><div class="s">交互均价 ${s.interactiveRuns ? `$${s.avgInteractiveCostUsd.toFixed(2)}` : '–'}</div></div>
+          <div class="tile"><div class="k">交互平均轮次</div><div class="v">${s.interactiveRuns ? s.avgInteractiveTurns : '–'}</div><div class="s">≥16 轮占比 ${s.heavyTurnsRate.toFixed(1)}%</div></div>
+          <div class="tile"><div class="k">进度卡原位率</div><div class="v">${t.progressCardsSent ? `${t.progressPatchRate.toFixed(1)}%` : '–'}</div><div class="s">发卡 ${t.progressCardsSent} · 原位 ${t.progressPatchSuccess} · 降级 ${t.progressPatchFallback}</div></div>
+          <div class="tile"><div class="k">稳定性防线</div><div class="v">${t.rolloverTriggered} / ${t.maxTurnsRescued}</div><div class="s">会话轮转 / 超轮次抢救</div></div>
+          <div class="tile"><div class="k">案例记忆命中</div><div class="v">${s.caseMemoryHitCount}</div><div class="s">0ms 本地历史诊断召回</div></div>
+        </div>
+      </section>
+      <div class="split even">
+        <section class="sec"><h2>每日成本趋势（USD）</h2><div class="card an-chart"><div class="an-bars">${costBars}</div></div></section>
+        <section class="sec"><h2>每日交互均耗时（秒 · 绿&lt;60 / 橙&lt;180 / 红≥180）</h2><div class="card an-chart"><div class="an-bars">${secBars}</div></div></section>
+      </div>
+      <section class="sec"><h2>按项目拆解</h2>
+        <div class="wrap"><table><thead><tr><th>项目</th><th class="num">总次数（交互·快捷）</th><th class="num">成功率</th><th class="num">均耗时</th><th class="num">P90</th><th class="num">均轮次</th><th class="num">总成本</th><th class="num">交互均价</th></tr></thead><tbody>${projectRows}</tbody></table></div>
+      </section>
+      <section class="sec"><h2>高成本与慢查询 Top 10</h2>
+        <div class="wrap"><table class="fixed"><colgroup><col style="width:10.5rem"><col style="width:7.5rem"><col><col style="width:5rem"><col style="width:4.5rem"><col style="width:5.5rem"><col style="width:9.5rem"></colgroup>
+        <thead><tr><th>时间</th><th>项目</th><th>指令摘要</th><th class="num">耗时</th><th class="num">轮次</th><th class="num">成本</th><th>标记</th></tr></thead><tbody>${expensiveRows}</tbody></table></div>
+      </section>
+      <section class="sec"><h2>快捷脚本固化候选（可从高频慢查询降为 0ms）</h2>${candidateCards}</section>
+    `;
+
+    main.querySelectorAll('[data-days]').forEach((btn) => {
+      btn.onclick = () => { pref.set('analyticsDays', Number(btn.dataset.days)); analytics(); };
+    });
+    $('#anProject').onchange = (e) => { pref.set('analyticsProject', e.target.value); analytics(); };
+    $('#anRefresh').onclick = () => analytics();
+  }
+
   // ---------- 任务 ----------
   // 需处理的排前面：挂起 → 等人工 → 已暂停 → 在跑 → 闭环；同档内最近有动静的在前
   const STATE_RANK = { 挂起: 0, 等人工: 1, 已暂停: 2, 在跑: 3, 闭环: 4 };
@@ -1206,7 +1340,7 @@
 
   // ---------- 路由 ----------
   const routes = [
-    [/^$/, overview], [/^playground$/, playground], [/^tickets$/, tickets], [/^tickets\/([^/]+)$/, ticket], [/^bugs$/, bugs], [/^bugs\/([^/]+)$/, bug], [/^reqs$/, reqs], [/^reqs\/([^/]+)$/, req],
+    [/^$/, overview], [/^analytics$/, analytics], [/^playground$/, playground], [/^tickets$/, tickets], [/^tickets\/([^/]+)$/, ticket], [/^bugs$/, bugs], [/^bugs\/([^/]+)$/, bug], [/^reqs$/, reqs], [/^reqs\/([^/]+)$/, req],
     [/^docs(?:\/([^/]+)(?:\/([^/]+)(?:\/(.+))?)?)?$/, (a, t, f) => docs(a, t === '-' ? undefined : t, f)],
     [/^output-settings$/, outputSettings], [/^outputs$/, outputs], [/^outputs\/([^/]+)$/, outputDetail],
     [/^logs$/, logs], [/^env$/, env], [/^projects$/, projects], [/^stages$/, stages], [/^agents$/, agents], [/^restart$/, restart],
