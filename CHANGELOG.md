@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-29
+
+Phase 3A（业务效率与成本可观测大盘）：在 `:8377` Web 控制台上线只读业务效率与成本大盘（`#/analytics`），并同步提升高频慢查询推荐器的去噪信噪比：
+
+### 新增
+- **Web 控制台业务效率与成本大盘（`#/analytics`）**（`src/console/analytics.ts`、`src/console/routes.ts`、`web/index.html`、`web/app.js`、`web/style.css`、`src/__tests__/analytics.test.ts`、`src/__tests__/web.test.ts`）：
+  - 新增受登录态保护的 `GET /api/analytics?days=&project=` 接口，纯只读聚合 `data/adhoc/*.md`（含成功与异常）与 `logs/daemon.log` 尾部遥测（上限 2MB）；
+  - 侧边栏新增「效率大盘」视图，支持 `7 / 14 / 30 / 90` 天周期与项目筛选、8 张核心 KPI 卡（总次数/快捷占比、成功率、均耗时/P50/P90、总成本/均价、均轮次/`≥16` 轮占比、进度卡原位率、轮转与超轮次抢救、案例记忆命中）、双栏纯 CSS 每日成本与耗时趋势柱状图、按项目拆解表、高成本/慢查询 Top 10 与可折叠 `shortcuts.json` 候选草案。
+
+### 改进
+- **高频慢查询推荐器去噪升级**（`src/suggestShortcuts.ts`、`src/__tests__/suggestShortcuts.test.ts`）：过滤已固化的 `[定时播报 ...]` 任务，并在中文滑窗切词前先剥离「查下 / 分析下 / 这个问题」等整段泛指模板词，显著提升快捷脚本候选精准度。
+
 ## [0.13.0] — 2026-12-29
 
 Phase 2（双核热点解耦）：拆解项目内膨胀最严重的 `src/feishu/port.ts` 与 `src/daemon/adhoc.ts`，沉淀渠道无关交互状态机与三段式执行流水线，为多 IM 适配器与 Phase 3 能力叠加扫清耦合障碍（对外行为 100% 保持不变，原导出全部重导出兼容）：
