@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-29
+
+Phase 2（双核热点解耦）：拆解项目内膨胀最严重的 `src/feishu/port.ts` 与 `src/daemon/adhoc.ts`，沉淀渠道无关交互状态机与三段式执行流水线，为多 IM 适配器与 Phase 3 能力叠加扫清耦合障碍（对外行为 100% 保持不变，原导出全部重导出兼容）：
+
+### 架构重构
+- **拆解 `FeishuPort`（`1,568` → `676` 行薄门面 + 3 个高内聚模块）**：
+  - `src/interaction/pendingStore.ts`（305 行，零飞书 SDK / 卡片依赖）：沉淀渠道无关的 `PendingInteractionStore`、`waitFor`、`allowed` 权限校验、`dedupeKey` 同源去重、`ttlMs` 超时释放与 `tryAnswerByText` 自由文本表决解析（含 `splitTrailingRequest`）；
+  - `src/feishu/contextLookback.ts`（491 行）：抽出引用展开、合并转发解析、图片/附件下载（保留 CJK 路径安全删除）、置顶文件拉取与 4 层抗噪回看；
+  - `src/feishu/transport.ts`（131 行）：抽出纯飞书消息/卡片投递、`reply_in_thread` 回退群主线、`post` markdown 回退纯文本、原位 `patchCard`、表情回应与出件箱上传；
+  - `src/feishu/port.ts`（676 行）：收口为薄门面并采用懒初始化兼容既有 `Object.create(FeishuPort.prototype)` 单测与 `downloadQuotedResource` spy。
+- **拆解 `daemon/adhoc.ts`（`837` → `168` 行薄入口 + 3 段流水线，-80%）**：
+  - `src/daemon/promptAssembly.ts`（193 行）：只读边界护栏、业务单点/扩查纪律、仓库新鲜度提醒、在线表说明、超轮次抢救与 `composeAdhocPrompt`；
+  - `src/daemon/runOrchestrator.ts`（410 行）：`execAdhoc` / `draftRequirementFromChat`，负责并发闸门、目录生命周期、进度卡、新鲜度探测与 3 条弹性重试（超轮次抢救 / 上下文轮转 / 带图降级）；
+  - `src/daemon/resultDelivery.ts`（297 行）：`deliverAdhocSuccess` / `deliverAdhocError`，负责结构化归一化、原位卡片替换、在线表子进程写回、指针更新、出件箱拦截与文件投递；
+  - `src/daemon/adhoc.ts`（168 行）：仅保留 `runFollowup` 续聊调度与完整向后兼容重导出。
+- **新增独立架构单测**：`src/__tests__/pendingStore.test.ts`（零飞书依赖验证交互状态机全部边界）与 `src/__tests__/promptAssembly.test.ts`；全量 `72` 个测试文件（`829` 项测试）100% 通过。
+
 ## [0.12.1] — 2026-12-29
 
 基于 `v0.12.0` 首批线上运行观测（21.5 小时 4/4 成功）捕捉到的 3 项细节补丁修复：
