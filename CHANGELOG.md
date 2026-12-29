@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [0.12.1] — 2026-12-29
+
+基于 `v0.12.0` 首批线上运行观测（21.5 小时 4/4 成功）捕捉到的 3 项细节补丁修复：
+
+### 修复
+- **情景案例记忆引用消息兜底召回**（`src/memory/caseIndex.ts`、`src/__tests__/caseIndex.test.ts`）：当用户正文仅含短口语（有效词 `< 2`，如只发「分析下」）时，自动回退从 `【用户引用的消息】` 与 `【本话题楼上刚补充的上下文】` 提取有效业务语义词（仍严格剔除单号与截图占位）。
+- **消除 `output-result` JSON 围栏外吞字冲突**（`src/daemon/adhoc.ts`、`src/followup.ts`、`src/__tests__/followup.test.ts`）：统一首轮与续聊提示词，要求待拍板问题必须全部写入 JSON 的 `actions` / `reqOptions`（详细选项放 `detail`），严禁在 JSON 围栏外另起正文列表导致飞书卡片漏显。
+- **规避 Bash heredoc 权限踩坑与分库盲查 `ir_module_module`**（`src/outbox.ts`、`src/daemon/adhoc.ts`、`src/__tests__/outbox.test.ts`、`src/__tests__/businessRoute.test.ts`）：在临时探针目录与单点快查第 7 条补充 `python -c` 内联替代路径，并明确独立业务分库通常不含 `ir_module_module`，减少无效探测轮次。
+
 ## [0.12.0] — 2026-12-28
 
 Phase 1（真实耗时与成本削减）：在不引入任何外部向量库依赖的前提下，为业务 `/run` 诊断补齐历史案例复用、同库批量探测纪律与高频慢查询离线聚类推荐：
