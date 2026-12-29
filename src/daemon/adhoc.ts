@@ -109,7 +109,7 @@ export function composeBusinessDiagnosticGuard(commandText: string, hasBoundShee
     '4. 严禁自发扩大范围普查：首轮禁止自发对日志/队列/业务大表跑跨天或全表 COUNT/GROUP BY 统计「同窗口还有多少条失败」；若发现疑似批量或时间窗口特征，把已定位的库表名、错误特征与时间窗口写入 JSON 的 internalHandoff，并在 actions 最后提示：「如需统计同批受影响数量或导出清单，请在本话题 @我 回复『查影响面』或『导出同批清单』」。',
     '5. 禁止写冗余报告与脚本进出件箱：详细推理与依据直接放入 JSON 的 detail 字段，未要求导出表格/文件时严禁往出件箱额外写入 .md/.txt 分析报告文件；排查用的 .py/.sh/.sql 等临时探针脚本必须写入专用临时工作目录，严禁写入出件箱。',
     '6. 大表窄窗口与 20s 超时护栏：查队列/日志等历史大表前，必须先从目标业务单据取出 create_date/write_date，在 WHERE 中强制带上窄时间上下界（如单据时间前后 30 分钟）或主键范围，严禁裸跑无时间边界的 LIKE \'%...%\'；只读连库须显式带 20 秒语句超时（如 psycopg2 传 options="-c statement_timeout=20000 -c default_transaction_read_only=on"）。若遇超时，最多收窄时间窗口至 1 小时内重试 1 次，严禁原样或无索引盲目重跑。',
-    '7. 同库合并单脚本探测（严禁一表一脚本）：针对同一个只读数据库（主业务库或只读从库），必须将目标单据主表、关联子表、日志/队列窄窗记录、配置/模块版本核对（如 ir_module_module / 关键配置项）合并写入 1 个只读 Python/SQL 探针脚本（落盘专用临时工作目录）一次性查询并结构化打印；严禁拆成 p1.py、p2.py、p3.py 等每表一个脚本逐轮往返。若首脚本揭示新的关联主键或异常线索，最多再补 1 个汇总复核脚本收口。',
+    '7. 同库合并单脚本探测（严禁一表一脚本）：针对同一个只读数据库（主业务库或只读从库），必须将目标单据主表、关联子表、日志/队列窄窗记录、配置/模块版本核对（如主库 ir_module_module / 关键配置项；注意独立业务分库通常不含 ir_module_module，切勿盲查）合并写入 1 个只读 Python/SQL 探针脚本（落盘专用临时工作目录；若 Bash heredoc 写脚本受限，直接改用 python -c 内联执行）一次性查询并结构化打印；严禁拆成 p1.py、p2.py、p3.py 等每表一个脚本逐轮往返。若首脚本揭示新的关联主键或异常线索，最多再补 1 个汇总复核脚本收口。',
   ].join('\n');
 }
 
@@ -303,7 +303,7 @@ export async function execAdhoc(
   // 需求话题的访谈：第 3 轮起逼出《需求说明》（src/requirements.ts roundNudge）
   const buildPrompt = (core: string): string => {
     const nudge = reqNudgeFor(rootId, { skipInterviewPrompt: Boolean(req && core.includes('## 要填满的槽位')) });
-    const generic = `${core}${nudge}\n\n${sheetLine}（${outboxPromptLine(outbox)}\n${scratchPromptLine(scratch)}）\n\n（结果会按用户选择的档位发到中文业务群，请全程用中文回复；结尾若有需要用户决定的问题，请逐条编号并给出可选项。你运行在无人值守环境：没有权限提示可点，工具不可用就是不可用——做不到的事直接说做不到，并给出替代路径。你没有 Edit/Write 工具，本会话与后续续聊都不会获得写权限，也不要用 Bash 改写仓库文件绕过限制——不要向用户提出「授予写入权限」这类不存在的选项；${reqGuidance}**不要把长任务放到后台然后结束会话**——你一结束就没人会「回来汇报」，出件箱目录也会被清理，后台进程的产物会丢；长任务在本会话内跑完并把产物写进出件箱，跑不完就分批：先交付已完成的部分，并明确告诉用户下一句说什么可以接着跑。${freshnessHint ? `\n${freshnessHint}` : ''}${readOnlyGuard ? `\n${readOnlyGuard}` : ''}）`;
+    const generic = `${core}${nudge}\n\n${sheetLine}（${outboxPromptLine(outbox)}\n${scratchPromptLine(scratch)}）\n\n（结果会按用户选择的档位发到中文业务群，请全程用中文回复；若有需要用户决定的待拍板问题，必须全部写入 JSON 的 actions / reqOptions（详细选项可补充在 detail 内），严禁在 \`\`\`output-result JSON 围栏外附加任何正文、问题列表或寒暄（围栏外文字不会显示在飞书卡片上）。你运行在无人值守环境：没有权限提示可点，工具不可用就是不可用——做不到的事直接说做不到，并给出替代路径。你没有 Edit/Write 工具，本会话与后续续聊都不会获得写权限，也不要用 Bash 改写仓库文件绕过限制——不要向用户提出「授予写入权限」这类不存在的选项；${reqGuidance}**不要把长任务放到后台然后结束会话**——你一结束就没人会「回来汇报」，出件箱目录也会被清理，后台进程的产物会丢；长任务在本会话内跑完并把产物写进出件箱，跑不完就分批：先交付已完成的部分，并明确告诉用户下一句说什么可以接着跑。${freshnessHint ? `\n${freshnessHint}` : ''}${readOnlyGuard ? `\n${readOnlyGuard}` : ''}）`;
     return req ? `${nudge}\n\n## 本轮输入材料（不是技能调用指令）\n${core}` : `${generic}\n\n${composeOutputInstructions()}\n内部工具名称、调用参数和交接说明仅留在执行日志，不默认放进业务摘要或详情。`;
   };
   let prompt = buildPrompt(corePrompt);

@@ -1,4 +1,4 @@
-import { stripQuote } from '../followup.js';
+import { QUOTE_MARK, stripQuote, THREAD_LOOKBACK_MARK } from '../followup.js';
 import { keywords } from '../knowledge.js';
 import { listOutputRecords, type OutputRecord } from '../output/records.js';
 
@@ -53,15 +53,35 @@ function isUsefulTerm(term: string): boolean {
 
 const FILLER_PHRASE_RE = /(?:请?帮(?:我|忙)(?:看(?:一下|下)?|查(?:一下|下)?|分析(?:一下|下)?|排查(?:一下|下)?|定位(?:一下|下)?)?|怎么回事|什么原因|为什么|为何|能不能|有没有|可以吗|怎么办|请问|麻烦|谢谢|分析下|排查下|看一下|查一下|看看|看下|查下|一下)/g;
 
-/** 从提问原文提取去除单号、占位与高频口语停用词后的语义检索词项 */
-export function extractCaseQueryTerms(query: string): string[] {
-  const cleaned = stripQuote(query)
+function extractTermsFromSegment(text: string): string[] {
+  const cleaned = text
     .replace(NOISE_DIRECTIVE_RE, ' ')
     .replace(ENTITY_CODE_RE, ' ')
     .replace(FILLER_PHRASE_RE, ' ')
     .trim();
   if (!cleaned) return [];
   return [...new Set(keywords(cleaned).filter(isUsefulTerm))];
+}
+
+function extractContextAfterMarks(query: string): string {
+  const positions = [query.indexOf(QUOTE_MARK), query.indexOf(THREAD_LOOKBACK_MARK)].filter((idx) => idx >= 0);
+  if (!positions.length) return '';
+  const start = Math.min(...positions);
+  return query
+    .slice(start)
+    .replaceAll(QUOTE_MARK, ' ')
+    .replaceAll(THREAD_LOOKBACK_MARK, ' ')
+    .trim();
+}
+
+/** 从提问原文提取去除单号、占位与高频口语停用词后的语义检索词项；正文不足 2 词时回退提取引用/楼上上下文 */
+export function extractCaseQueryTerms(query: string): string[] {
+  const ownTerms = extractTermsFromSegment(stripQuote(query));
+  if (ownTerms.length >= 2) return ownTerms;
+  const context = extractContextAfterMarks(query);
+  if (!context) return ownTerms;
+  const contextTerms = extractTermsFromSegment(context);
+  return [...new Set([...ownTerms, ...contextTerms])];
 }
 
 function normalizeTitleKey(title: string): string {

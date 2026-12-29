@@ -81,6 +81,7 @@ describe('composeFollowupPrompt', () => {
     expect(p).toContain('合并 LS-009 到 master');
     expect(p).toContain('是否 push 到远程');
     expect(p).toContain('1 要 push；2 目录删掉');
+    expect(p).toContain('严禁在 JSON 围栏外');
   });
 
   it('续轮降级时原始任务不丢失（信息损失回归：第 2 轮起原任务曾从提示词里消失）', () => {

@@ -223,6 +223,7 @@ describe('outbox：会话出件箱 → 编排器代发飞书文件与安全护�
     // 会话结束后 scratchDir 与 outbox 均已被彻底清理
     expect(fs.existsSync(capturedScratch)).toBe(false);
     expect(fs.existsSync(capturedOutbox)).toBe(false);
+    expect(scratchPromptLine('/tmp/scratch')).toContain('python -c');
   });
 
   it('recentImages：只取 since 之后改动的非空图片，按名排序', () => {

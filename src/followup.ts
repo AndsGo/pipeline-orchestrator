@@ -323,6 +323,6 @@ export function composeFollowupPrompt(last: LastRun, reply: string): string {
     '## 用户这次的答复',
     reply,
     '',
-    '按答复继续执行。答复没有覆盖到的待决问题：先办已明确的部分，结尾把仍未决的项重新逐条编号列出。',
+    '按答复继续执行。答复没有覆盖到的待决问题：先办已明确的部分，将仍未决的项收入结构化 JSON 的 actions / detail 中（严禁在 JSON 围栏外另起正文列表）。',
   ].join('\n');
 }

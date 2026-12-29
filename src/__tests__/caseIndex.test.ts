@@ -74,6 +74,34 @@ describe('caseIndex：零依赖本地情景案例记忆', () => {
     expect(terms.some((t) => t.includes('alx'))).toBe(false);
     expect(terms.some((t) => t.includes('忽略'))).toBe(false);
     expect(extractCaseQueryTerms('帮我看看 ALX060816 怎么回事')).toEqual([]);
+
+    // 正文只有口语（如「分析下」）时，兜底从【用户引用的消息】提取语义词项
+    const quoteFallback = extractCaseQueryTerms('分析下\n\n【用户引用的消息】\nALX060816 报错：图库中心图片同步刊登失败');
+    expect(quoteFallback.some((t) => t.includes('图库'))).toBe(true);
+    expect(quoteFallback.some((t) => t.includes('刊登'))).toBe(true);
+    expect(quoteFallback.some((t) => t.includes('alx'))).toBe(false);
+
+    // 正文与引用都只有单号和截图占位时，安全返回空数组
+    expect(extractCaseQueryTerms('分析下\n\n【用户引用的消息】\nALF031208\nALJ022248\n[图片已保存：D:/tmp/a.jpg]')).toEqual([]);
+  });
+
+  it('recalls relevant cases via quoted message fallback when user text is only "分析下"', () => {
+    const records: OutputRecord[] = [
+      makeRecord({
+        id: '00000000-0000-4000-8000-000000000099',
+        createdAt: '2026-12-27T09:00:00.000Z',
+        title: '图库中心图片同步刊登页延迟 · odoo-product',
+        summary: '**图库中心图片需要等低风险审核通过后才同步到新建刊登页。**',
+        evidence: ['hbo_product_gallery/models/gallery_sync.py:88'],
+      }),
+    ];
+    const hits = recallRelevantCases(
+      '分析下\n\n【用户引用的消息】\nALX060816 报错：图库中心图片同步刊登失败',
+      'odoo-product',
+      { records, nowMs, limit: 2 },
+    );
+    expect(hits).toHaveLength(1);
+    expect(hits[0].id).toBe('00000000-0000-4000-8000-000000000099');
   });
 
   it('recalls top 2 relevant verified same-project cases with recency boost and deduplication', () => {

@@ -180,7 +180,7 @@ export function outboxPromptLine(dir: string): string {
 
 /** 提示词里告诉会话临时探针脚本与中间数据应该写到独立临时目录 */
 export function scratchPromptLine(dir: string): string {
-  return `排查过程中需要编写和运行的临时探针脚本（.py / .sh / .sql 等）或中间临时数据，请一律写到专用临时工作目录 ${dir}/ 下（已存在，会话结束后自动销毁，绝不会发到群里），严禁写进出件箱或业务代码仓库。`;
+  return `排查过程中需要编写和运行的临时探针脚本（.py / .sh / .sql 等）或中间临时数据，请一律写到专用临时工作目录 ${dir}/ 下（已存在，会话结束后自动销毁，绝不会发到群里），严禁写进出件箱或业务代码仓库。如在 Bash 中使用 heredoc（cat <<'EOF'）写文件遇到权限或语法受限，直接改用 python -c 内联执行或用 python 写入该临时目录即可，无需反复重试 heredoc。`;
 }
 
 /** 某目录里在 sinceMs 之后改动过的图片（验收 e2e 截图随结果一起发） */

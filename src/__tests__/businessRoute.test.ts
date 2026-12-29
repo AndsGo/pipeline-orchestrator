@@ -1191,6 +1191,8 @@ describe('Business-first deterministic /run routing, escalation, and image fallb
     expect(quick).toContain('同库合并单脚本探测');
     expect(quick).toContain('严禁拆成 p1.py、p2.py、p3.py');
     expect(quick).toContain('ir_module_module');
+    expect(quick).toContain('独立业务分库通常不含 ir_module_module');
+    expect(quick).toContain('python -c');
 
     const scope = composeBusinessDiagnosticGuard('导出同批受影响清单', false);
     expect(scope).toContain('同库合并脚本查询');
