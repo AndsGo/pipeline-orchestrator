@@ -27,6 +27,8 @@ import { removeFile } from '../paths.js';
 import type { ChatRef } from '../ports.js';
 import type { ProgressController } from '../progress.js';
 import type { Project } from '../projects.js';
+import { appendRbacAudit } from '../rbac/guard.js';
+import type { DataScopeRule, RbacRole } from '../rbac/policy.js';
 import { parseRequirementCard, renderRequirementCard } from '../requirements.js';
 import { applyCleanup, runSheetWorker } from '../sheetWriteback.js';
 import { rememberThreadRun } from '../threads.js';
@@ -150,6 +152,8 @@ export interface DeliverSuccessParams {
   sheetBefore: Record<string, string> | null;
   boundSheet?: LastRun['sheet'];
   progress?: ProgressController;
+  restrictedScopes?: DataScopeRule[];
+  rbacRole?: RbacRole;
 }
 
 /** 成功结果交付：结构化归一化、原位卡片替换、在线表子进程写回、会话指针更新与出件箱安全投递 */
@@ -213,7 +217,8 @@ export async function deliverAdhocSuccess(p: DeliverSuccessParams): Promise<{ ke
 
   let sheet = boundSheet;
   let sheetNote = '';
-  if (port.sheets && ((boundSheet && sheetBefore) || collectOutbox(outbox).files.some((f) => /\.(csv|xlsx)$/i.test(f)))) {
+  const boxPreview = collectOutbox(outbox, { restrictedScopes: p.restrictedScopes });
+  if (port.sheets && ((boundSheet && sheetBefore) || boxPreview.files.some((f) => /\.(csv|xlsx)$/i.test(f)))) {
     try {
       const sr = await runSheetWorker({ sheet: boundSheet, sheetDir, sheetBefore, outbox }, log);
       sheet = sr.sheet;
@@ -263,10 +268,23 @@ export async function deliverAdhocSuccess(p: DeliverSuccessParams): Promise<{ ke
     if (!merged) await port.notify('执行', sheetNote, chat);
   }
 
-  const box = collectOutbox(outbox);
+  const box = collectOutbox(outbox, { restrictedScopes: p.restrictedScopes });
   if (box.blocked.length) {
     log(`  ⚠ 出件箱安全拦截（已丢弃，不发群）：${box.blocked.join('、')}`);
     for (const item of box.blocked) {
+      if (item.includes('命中受限数据域')) {
+        appendRbacAudit({
+          at: new Date().toISOString(),
+          mode: 'enforced',
+          outcome: 'outbox-blocked',
+          sender: p.requesterId ?? 'unknown',
+          role: p.rbacRole ?? 'operator',
+          project: project.alias,
+          stage: 'outbox',
+          rule: item,
+          excerpt: commandText.slice(0, 120),
+        });
+      }
       const blockedName = item.replace(/（[^（）]+）$/, '');
       if (blockedName) {
         try { removeFile(path.join(outbox, blockedName)); } catch { /* ignore */ }

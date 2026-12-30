@@ -130,4 +130,62 @@ describe('web 服务挂载', () => {
     expect(body).toHaveProperty('topExpensiveRuns');
     expect(body).toHaveProperty('shortcutCandidates');
   });
+
+  it('控制台 GET / PUT /api/rbac 校验登录态、乐观锁与非法正则', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-rbac-'));
+    tmpDirs.push(dir);
+    vi.stubEnv('PIPELINE_DATA_DIR', dir);
+
+    const base = await serve({ CONSOLE_TOKEN: 'long-enough' });
+    expect((await fetch(`${base}/api/rbac`)).status).toBe(401);
+
+    const login = await fetch(`${base}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'long-enough' }),
+    });
+    const cookie = login.headers.get('set-cookie')?.split(';')[0] ?? '';
+
+    const getRes = await fetch(`${base}/api/rbac`, { headers: { cookie } });
+    expect(getRes.status).toBe(200);
+    const data = await getRes.json();
+    expect(data.configuration.mode).toBe('off');
+    expect(data.configuration.scopes).toHaveLength(5);
+
+    const putRes = await fetch(`${base}/api/rbac`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({
+        revision: 0,
+        configuration: { ...data.configuration, mode: 'audit', defaultDailyBudgetUsd: 12 },
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    const saved = await putRes.json();
+    expect(saved.revision).toBe(1);
+    expect(saved.mode).toBe('audit');
+    expect(saved.defaultDailyBudgetUsd).toBe(12);
+
+    // 并发旧版本 409
+    const conflict = await fetch(`${base}/api/rbac`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ revision: 0, configuration: data.configuration }),
+    });
+    expect(conflict.status).toBe(409);
+
+    // 非法正则 400
+    const bad = await fetch(`${base}/api/rbac`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({
+        revision: 1,
+        configuration: {
+          ...saved,
+          scopes: [{ id: 'bad', label: 'bad', enabled: true, intentPatterns: ['('], blockedColumns: [] }],
+        },
+      }),
+    });
+    expect(bad.status).toBe(400);
+  });
 });

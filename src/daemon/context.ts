@@ -27,6 +27,7 @@ export interface AdhocEntry {
   costUsd: number;
   costStatus?: import('../cost.js').CostStatus;
   sessionId?: string;
+  requester?: string;
 }
 
 export interface DaemonContext {

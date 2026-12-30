@@ -28,11 +28,22 @@ export interface TextRunOpts {
   independentChildProbe?: boolean;
   /** Optional real-time sanitized progress event callback. */
   onProgress?: (event: ProgressEvent) => void;
+  /** Optional PIPELINE_* scoped environment variables (e.g. RBAC metadata / DB profile). */
+  extraEnv?: Record<string, string>;
 }
 export interface ClaudeJsonOpts extends TextRunOpts { schema: object; mcpConfigFile?: string; }
+/** Filter extraEnv to strictly PIPELINE_* keys so callers can never override PATH/HOME/auth keys. */
+export function filterPipelineEnv(extraEnv?: Record<string, string>): Record<string, string> {
+  if (!extraEnv) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(extraEnv)) {
+    if (/^PIPELINE_[A-Z0-9_]+$/.test(k) && typeof v === 'string') out[k] = v;
+  }
+  return out;
+}
 /** Only names are persisted, never credential values. */
-export function credentialEnvironment(ref?: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, MSYS_NO_PATHCONV: '1', MSYS2_ARG_CONV_EXCL: '*' };
+export function credentialEnvironment(ref?: string, extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...filterPipelineEnv(extraEnv), MSYS_NO_PATHCONV: '1', MSYS2_ARG_CONV_EXCL: '*' };
   if (ref) {
     if (!/^[A-Z][A-Z0-9_]*$/.test(ref) || !process.env[ref]) throw new Error(`CLI 凭据引用不可用：${ref}`);
     env.ANTHROPIC_API_KEY = process.env[ref];
@@ -77,7 +88,7 @@ async function execute(opts: TextRunOpts & { schema?: object; mcpConfigFile?: st
     const version = /^(\d+)\.(\d+)\.(\d+)/.exec(await cliVersion('claude'));
     if (!version || Number(version[1]) < 2 || (Number(version[1]) === 2 && (Number(version[2]) < 1 || (Number(version[2]) === 1 && Number(version[3]) < 295)))) throw new Error('Claude implement 原生角色门禁需要 Claude Code >= 2.1.295（支持 onFailure:block）');
   }
-  const env = credentialEnvironment(opts.credentialRef);
+  const env = credentialEnvironment(opts.credentialRef, opts.extraEnv);
   const schemaFile = opts.schema ? path.join(os.tmpdir(), `pipeline-schema-${randomUUID()}.json`).replace(/\\/g, '/') : undefined;
   const roleSettings = opts.claudeRolePolicy ? claudeRoleSettings() : undefined;
   try {

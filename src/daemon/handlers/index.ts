@@ -1,5 +1,9 @@
 import type { Command } from '../../commands.js';
+import { atText, isFeishuUserOpenId } from '../../feishu/card.js';
 import type { ChatRef } from '../../ports.js';
+import { projectOfTicket, resolveProject } from '../../projects.js';
+import { checkRbacPreFlight } from '../../rbac/guard.js';
+import { readSnapshot } from '../../ticket.js';
 import type { CommandOf, DaemonContext } from '../context.js';
 import * as addproject from './addproject.js';
 import * as amend from './amend.js';
@@ -48,7 +52,35 @@ export const handlers: { [K in Command['kind']]: Handler<K> } = {
   unknown: unknown.handle,
 };
 
+function targetProjectForCommand(ctx: DaemonContext, c: Command) {
+  if ('project' in c && typeof c.project === 'string' && c.project.trim()) {
+    return resolveProject(ctx.projects, c.project);
+  }
+  if ('ticket' in c && typeof c.ticket === 'string' && c.ticket.trim()) {
+    const alias = readSnapshot(c.ticket)?.project;
+    return (alias ? resolveProject(ctx.projects, alias) : null) ?? projectOfTicket(ctx.projects, c.ticket);
+  }
+  return null;
+}
+
 /** 按 kind 分发。断言是安全的：映射类型已保证 handlers[k] 收的就是 kind 为 k 的指令 */
-export function dispatch(ctx: DaemonContext, c: Command, sender: string, chat?: ChatRef): Promise<void> {
+export async function dispatch(ctx: DaemonContext, c: Command, sender: string, chat?: ChatRef): Promise<void> {
+  // run 与 followup 在解析出真实目标项目与快捷任务/展开标记后由各自处理器精确执行 RBAC 检查
+  if (c.kind !== 'run' && c.kind !== 'followup') {
+    const project = targetProjectForCommand(ctx, c);
+    const text = 'text' in c && typeof c.text === 'string'
+      ? c.text
+      : ('requirement' in c && typeof c.requirement === 'string' ? c.requirement : '');
+    const gate = checkRbacPreFlight({ sender, cmdKind: c.kind, project, text });
+    if (gate.auditWarning) {
+      ctx.log(`  [RBAC 影子审计] sender=${sender} role=${gate.principal.role} stage=${gate.stage} rule=${gate.rule}`);
+    }
+    if (!gate.allowed) {
+      ctx.log(`  [RBAC 拦截] sender=${sender} role=${gate.principal.role} stage=${gate.stage} rule=${gate.rule}`);
+      const mention = isFeishuUserOpenId(sender) ? `${atText(sender)} ` : '';
+      await ctx.port.notify('权限', `${mention}${gate.userMessage}`, chat);
+      return;
+    }
+  }
   return (handlers[c.kind] as Handler<Command['kind']>)(ctx, c, sender, chat);
 }

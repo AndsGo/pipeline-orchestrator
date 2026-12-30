@@ -14,9 +14,11 @@ import { collectOutbox, outboxDir } from './outbox.js';
 import { resolveOutput } from './output/configuration.js';
 import { composeOutputInstructions, fallbackOutputResponse, parseOutputResponse } from './output/presentation.js';
 import { createOutputRecord, renderOutput, type OutputDraft } from './output/records.js';
-import { dataDir } from './paths.js';
+import { dataDir, removeFile } from './paths.js';
 import { type ChatRef, chatIdOf, rootIdOf } from './ports.js';
 import type { Project } from './projects.js';
+import { appendRbacAudit, buildRbacChildEnv, getRestrictedScopes } from './rbac/guard.js';
+import { readRbacConfiguration, resolvePrincipal } from './rbac/policy.js';
 import { applyCleanup, runSheetWorker } from './sheetWriteback.js';
 import { getThread, readThreads, rememberThreadRun } from './threads.js';
 
@@ -381,6 +383,11 @@ export async function executeShortcut(
       }
     }
 
+    const rbacCfg = readRbacConfiguration();
+    const rbacPrincipal = resolvePrincipal(requesterId ?? 'unknown', project, rbacCfg);
+    const restrictedScopes = opts.scheduledSlot ? [] : getRestrictedScopes(rbacPrincipal, rbacCfg);
+    const rbacEnv = opts.scheduledSlot ? {} : buildRbacChildEnv(rbacPrincipal, project.alias);
+
     const scriptOut = await (opts.runner ?? runShortcutCommand)(project, spec, {
       PIPELINE_PROJECT_ALIAS: project.alias,
       PIPELINE_PROJECT_REPO: project.repo,
@@ -391,6 +398,7 @@ export async function executeShortcut(
       PIPELINE_SHEET_DIR: sheetDir,
       PIPELINE_OUTBOX_DIR: outbox,
       PIPELINE_HAS_BOUND_SHEET: boundSheet && sheetBefore ? '1' : '0',
+      ...rbacEnv,
     });
 
     let costUsd = 0;
@@ -451,7 +459,7 @@ export async function executeShortcut(
     let sheetNote = '';
     let sheetFailed = false;
     const hasSheetDirCsv = fs.existsSync(sheetDir) && fs.readdirSync(sheetDir).some((f) => /\.csv$/i.test(f));
-    const hasTopTable = collectOutbox(outbox).files.some((f) => /\.(csv|xlsx)$/i.test(f));
+    const hasTopTable = collectOutbox(outbox, { restrictedScopes }).files.some((f) => /\.(csv|xlsx)$/i.test(f));
     if (useSheet && (port.sheets || opts.sheetWriter) && ((boundSheet && hasSheetDirCsv) || hasTopTable)) {
       try {
         const res = await (opts.sheetWriter ?? runSheetWorker)({ sheet: boundSheet, sheetDir, sheetBefore, outbox }, log);
@@ -493,7 +501,29 @@ export async function executeShortcut(
       await port.notify('执行', sheetNote, opts.chat);
     }
 
-    const box = collectOutbox(outbox);
+    const box = collectOutbox(outbox, { restrictedScopes });
+    if (box.blocked.length) {
+      log(`  [shortcut:${spec.id}] 出件箱安全拦截（已丢弃）：${box.blocked.join('、')}`);
+      for (const item of box.blocked) {
+        if (item.includes('命中受限数据域')) {
+          appendRbacAudit({
+            at: new Date().toISOString(),
+            mode: 'enforced',
+            outcome: 'outbox-blocked',
+            sender: requesterId ?? 'unknown',
+            role: rbacPrincipal.role,
+            project: project.alias,
+            stage: 'outbox',
+            rule: item,
+            excerpt: opts.commandText.slice(0, 120),
+          });
+        }
+        const blockedName = item.replace(/（[^（）]+）$/, '');
+        if (blockedName) {
+          try { removeFile(path.join(outbox, blockedName)); } catch { /* ignore */ }
+        }
+      }
+    }
     if (box.files.length && port.sendFiles) {
       const sent = await port.sendFiles('执行', box.files, opts.chat);
       if (sent.failed.length) {
@@ -513,11 +543,12 @@ export async function executeShortcut(
 
     const at = new Date().toISOString();
     const seconds = Math.max(1, Math.round((Date.now() - t0) / 1000));
-    ctx.adhoc.push({ at, project: project.alias, text: opts.commandText.slice(0, 200), costUsd, costStatus: 'reported' });
+    ctx.adhoc.push({ at, project: project.alias, text: opts.commandText.slice(0, 200), costUsd, costStatus: 'reported', ...(requesterId ? { requester: requesterId } : {}) });
     writeAdhocRecord({
       cli: cliLabel,
       model: modelLabel,
       at,
+      ...(requesterId ? { requester: requesterId } : {}),
       project: project.alias,
       command: opts.commandText,
       prompt: `（项目快捷任务 ${project.alias}/${spec.id}，模式=${scriptOut.mode ?? 'direct'}）`,

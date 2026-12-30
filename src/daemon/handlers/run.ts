@@ -11,6 +11,8 @@ import { executeShortcut, findProjectShortcut } from '../../shortcuts.js';
 import type { CommandOf, DaemonContext } from '../context.js';
 import { isBusinessAudience, isExplicitMutationRequest, isMetaChitchatQuery } from '../adhoc.js';
 import { isCaseMemoryEnabled, recallRelevantCases, renderCaseMemoryBrief } from '../../memory/caseIndex.js';
+import { atText, isFeishuUserOpenId } from '../../feishu/card.js';
+import { checkRbacPreFlight } from '../../rbac/guard.js';
 
 export async function handle(ctx: DaemonContext, c: CommandOf<'run'>, sender: string, chat?: ChatRef): Promise<void> {
   const { port, projects, cfg, log } = ctx;
@@ -47,13 +49,28 @@ export async function handle(ctx: DaemonContext, c: CommandOf<'run'>, sender: st
   if (chat && !projects.some((p) => p.chatId === chatIdOf(chat))) writeSticky(chatIdOf(chat)!, project.alias);
   const sourceMessageIds = [c.messageId, c.quotedMessageId].filter((id): id is string => Boolean(id?.trim()));
   const isSlashCmd = isProjectSlashCommand(c.text);
-  if (!isSlashCmd) {
-    const shortcut = findProjectShortcut(project, c.text);
-    if (shortcut) {
-      log(`/run 命中项目快捷任务 ${project.alias}/${shortcut.id}`);
-      await executeShortcut(ctx, project, shortcut, { commandText: c.text, chat, requester: sender, sourceMessageIds });
-      return;
-    }
+  const shortcut = !isSlashCmd ? findProjectShortcut(project, c.text) : null;
+  const rbacGate = checkRbacPreFlight({
+    sender,
+    cmdKind: 'run',
+    project,
+    text: c.text,
+    isSlashRun: isSlashCmd,
+    isShortcut: Boolean(shortcut),
+  });
+  if (rbacGate.auditWarning) {
+    log(`  [RBAC 影子审计] sender=${sender} role=${rbacGate.principal.role} stage=${rbacGate.stage} rule=${rbacGate.rule}`);
+  }
+  if (!rbacGate.allowed) {
+    log(`  [RBAC 拦截] sender=${sender} role=${rbacGate.principal.role} stage=${rbacGate.stage} rule=${rbacGate.rule}`);
+    const mention = isFeishuUserOpenId(sender) ? `${atText(sender)} ` : '';
+    await port.notify('权限', `${mention}${rbacGate.userMessage}`, chat);
+    return;
+  }
+  if (shortcut) {
+    log(`/run 命中项目快捷任务 ${project.alias}/${shortcut.id}`);
+    await executeShortcut(ctx, project, shortcut, { commandText: c.text, chat, requester: sender, sourceMessageIds });
+    return;
   }
   let slashRisks: string[] = []; // 执行失败时要据此提醒"远端状态未知"
   log(`/run on ${project.alias}${isSlashCmd ? '（斜杠指令）' : ''}: ${c.text.slice(0, 100)}`);

@@ -43,6 +43,8 @@ import { applyBugAction, BugConflictError, BugStoreError, createBug, listBugs, r
 import { enqueueBugRequest, readBugRequest } from '../daemon/bugMailbox.js';
 import { buildAnalytics } from './analytics.js';
 import { getPlaygroundRuntime } from './playground.js';
+import { listRbacAudit } from '../rbac/guard.js';
+import { RbacConfigError, RbacConflictError, readRbacConfiguration, writeRbacConfiguration } from '../rbac/policy.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
@@ -509,6 +511,24 @@ async function api(req: http.IncomingMessage, res: Res, url: URL): Promise<void>
     return json(res, 200, getPlaygroundRuntime(envFile, log).reset());
   }
 
+  if (p === '/api/rbac' && method === 'GET') {
+    const peopleRes = await peopleHints();
+    return json(res, 200, {
+      configuration: readRbacConfiguration(),
+      projects: projectsNow().map((pr) => ({ alias: pr.alias, owner: pr.owner })),
+      people: peopleRes.people,
+      peopleNote: peopleRes.note,
+      audit: listRbacAudit(40),
+    });
+  }
+  if (p === '/api/rbac' && method === 'PUT') {
+    const b = (await readBody(req)) as { revision?: number; configuration?: unknown };
+    if (!b || !Number.isSafeInteger(b.revision) || !b.configuration) {
+      return json(res, 400, { error: '配置或版本不合法' });
+    }
+    return json(res, 200, writeRbacConfiguration(b.revision!, b.configuration));
+  }
+
   if (p === '/api/analytics' && method === 'GET') {
     const rawDays = Number.parseInt(url.searchParams.get('days') ?? '7', 10);
     const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.min(365, rawDays) : 7;
@@ -573,7 +593,7 @@ export function createConsoleRoute(
       serveStatic(url.pathname, res);
     } catch (e) {
       log(`${req.method} ${url.pathname} 失败：${(e as Error).message}`);
-      if (!res.headersSent) json(res, e instanceof OutputConfigurationConflictError || e instanceof BugConflictError ? 409 : e instanceof ExecutionConfigError || e instanceof OutputConfigurationError || e instanceof BugStoreError || (e as Error).message === 'bad json' ? 400 : 500, { error: (e as Error).message });
+      if (!res.headersSent) json(res, e instanceof OutputConfigurationConflictError || e instanceof BugConflictError || e instanceof RbacConflictError ? 409 : e instanceof ExecutionConfigError || e instanceof OutputConfigurationError || e instanceof BugStoreError || e instanceof RbacConfigError || (e as Error).message === 'bad json' ? 400 : 500, { error: (e as Error).message });
     }
     return true;
   };

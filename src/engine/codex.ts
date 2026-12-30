@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PLUGIN_DIR, STAGES } from '../config.js';
-import type { RunOutcome, TextRunOpts, ClaudeJsonOpts } from '../runner.js';
+import { filterPipelineEnv, type RunOutcome, type TextRunOpts, type ClaudeJsonOpts } from '../runner.js';
 import { wireSchema } from '../schema.js';
 import { readProfile } from '../profile.js';
 import type { Envelope, Stage, StageResult } from '../types.js';
@@ -204,6 +204,7 @@ interface ExecOpts {
   /** 追加的 codex 参数（浏览器 e2e 的 MCP 声明与自动审批） */
   extraArgs?: string[];
   onProgress?: (event: ProgressEvent) => void;
+  extraEnv?: Record<string, string>;
 }
 
 interface ExecOutcome {
@@ -262,7 +263,7 @@ async function execCodex(o: ExecOpts): Promise<ExecOutcome> {
   const args = o.resumeSessionId ? ['exec', 'resume', ...common, o.resumeSessionId, '-'] : ['exec', ...common, '-'];
   const { cmd, prefix } = codexCommand();
   try {
-    const env = codexEnvironment();
+    const env = { ...codexEnvironment(), ...filterPipelineEnv(o.extraEnv) };
     // Authentication/configuration remain native; a new CLI must not inherit the
     // hosting Codex agent's thread identity and accidentally join its agent tree.
     const result = await runProcess(cmd, [...prefix, ...args], {
@@ -394,6 +395,7 @@ export const codexEngine: Engine = {
       resumeSessionId: opts.resumeSessionId,
       timeoutMs: opts.timeoutMs ?? 60 * 60 * 1000,
       onProgress: opts.onProgress,
+      extraEnv: opts.extraEnv,
     });
     if (opts.resumeSessionId && r.summary.errorMessage && !r.summary.sessionId) {
       // 原生续聊失败保持显式错误，调用方不得自动新建会话替代。

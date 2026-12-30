@@ -15,6 +15,8 @@ import { extractOutputOverride } from '../output/presentation.js';
 import { chatIdOf, rootIdOf, type ChatRef } from '../ports.js';
 import { isProgressCardEnabled, ProgressController, type ProgressEvent } from '../progress.js';
 import type { Project } from '../projects.js';
+import { buildRbacChildEnv, composeRbacPromptRestriction, getRestrictedScopes } from '../rbac/guard.js';
+import { readRbacConfiguration, resolvePrincipal } from '../rbac/policy.js';
 import { formatRepoFreshnessHint, inspectRepoFreshness } from '../repoFreshness.js';
 import { getThread } from '../threads.js';
 import type { DaemonContext } from './context.js';
@@ -111,6 +113,11 @@ export async function execAdhoc(
 
   const business = isBusinessAudience(project.repo);
   const metaChitchat = isMetaChitchatQuery(commandText);
+  const rbacCfg = readRbacConfiguration();
+  const rbacPrincipal = resolvePrincipal(requesterId ?? 'unknown', project, rbacCfg);
+  const rbacRestriction = !req ? composeRbacPromptRestriction(rbacPrincipal, rbacCfg) : '';
+  const rbacChildEnv = buildRbacChildEnv(rbacPrincipal, project.alias);
+  const restrictedScopes = getRestrictedScopes(rbacPrincipal, rbacCfg);
   let freshnessHint = '';
   if (!req && !metaChitchat) {
     try {
@@ -137,6 +144,7 @@ export async function execAdhoc(
     slashRisks,
     commandText,
     freshnessHint,
+    rbacRestriction,
   });
   let prompt = buildPrompt(corePrompt);
   let frozenSnapshot = opts?.prev?.execution;
@@ -152,6 +160,7 @@ export async function execAdhoc(
       maxTurns: 40,
       budgetUsd: Number(process.env.PIPELINE_RUN_BUDGET ?? 3),
       pluginDir: PLUGIN_DIR,
+      extraEnv: rbacChildEnv,
       onProgress: progress ? (ev: ProgressEvent) => progress.push(ev) : undefined,
     };
     const maxRunTurns = frozenSnapshot?.maxTurns ?? baseRunOpts.maxTurns;
@@ -245,7 +254,7 @@ export async function execAdhoc(
     }
 
     const at = new Date().toISOString();
-    ctx.adhoc.push({ at, project: project.alias, text: commandText.slice(0, 200), costUsd: r.costUsd, costStatus: r.costStatus, sessionId: r.sessionId });
+    ctx.adhoc.push({ at, project: project.alias, text: commandText.slice(0, 200), costUsd: r.costUsd, costStatus: r.costStatus, sessionId: r.sessionId, ...(requesterId ? { requester: requesterId } : {}) });
     recorded = true;
     const seconds = Math.round((Date.now() - t0) / 1000);
     const file = writeAdhocRecord({
@@ -263,6 +272,7 @@ export async function execAdhoc(
       seconds,
       isError: r.isError,
       sessionId: r.sessionId,
+      ...(requesterId ? { requester: requesterId } : {}),
     });
     const tail = `${formatCost(r.costUsd, r.costStatus)} · ${r.turns} 轮 · ${seconds}s`;
     log(`/run ${r.isError ? '会话异常' : '完成'}：${tail}，输出 ${r.text.length} 字符${file ? ` → ${path.basename(file)}` : ''}`);
@@ -323,6 +333,8 @@ export async function execAdhoc(
         sheetBefore,
         boundSheet,
         progress,
+        restrictedScopes,
+        rbacRole: rbacPrincipal.role,
       });
       keepOutbox = outcome.keepOutbox;
     }
@@ -332,7 +344,7 @@ export async function execAdhoc(
     const at = new Date().toISOString();
     const costStatus = usage?.costStatus ?? 'unknown';
     if (!recorded) {
-      ctx.adhoc.push({ at, project: project.alias, text: commandText.slice(0, 200), costUsd: usage?.total_cost_usd ?? 0, costStatus, sessionId: usage?.session_id });
+      ctx.adhoc.push({ at, project: project.alias, text: commandText.slice(0, 200), costUsd: usage?.total_cost_usd ?? 0, costStatus, sessionId: usage?.session_id, ...(requesterId ? { requester: requesterId } : {}) });
       writeAdhocRecord({
         at,
         project: project.alias,
@@ -345,6 +357,7 @@ export async function execAdhoc(
         seconds: Math.round((Date.now() - t0) / 1000),
         isError: true,
         sessionId: usage?.session_id,
+        ...(requesterId ? { requester: requesterId } : {}),
       });
     }
     log(`/run 失败：${(e as Error).message.slice(0, 200)}`);

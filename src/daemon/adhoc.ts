@@ -1,4 +1,6 @@
+import { atText, isFeishuUserOpenId } from '../feishu/card.js';
 import { DROPPED } from '../feishu/port.js';
+import { checkRbacPreFlight } from '../rbac/guard.js';
 import {
   describeLastRun,
   readInterruptedRunFor,
@@ -138,6 +140,22 @@ async function runFollowupOnce(ctx: DaemonContext, reply: string, chat?: ChatRef
       return;
     }
     const shortcut = findProjectShortcut(project, reply);
+    const rbacGate = checkRbacPreFlight({
+      sender: requester ?? 'unknown',
+      cmdKind: 'followup',
+      project,
+      text: reply,
+      isShortcut: Boolean(shortcut),
+    });
+    if (rbacGate.auditWarning) {
+      log(`  [RBAC 影子审计] sender=${requester ?? 'unknown'} role=${rbacGate.principal.role} stage=${rbacGate.stage} rule=${rbacGate.rule}`);
+    }
+    if (!rbacGate.allowed) {
+      log(`  [RBAC 拦截] sender=${requester ?? 'unknown'} role=${rbacGate.principal.role} stage=${rbacGate.stage} rule=${rbacGate.rule}`);
+      const mention = isFeishuUserOpenId(requester) ? `${atText(requester)} ` : '';
+      await port.notify('权限', `${mention}${rbacGate.userMessage}`, chat);
+      return;
+    }
     if (shortcut) {
       log(`续聊命中项目快捷任务 ${project.alias}/${shortcut.id}`);
       await executeShortcut(ctx, project, shortcut, { commandText: reply, chat, prev: last, requester, sourceMessageIds });

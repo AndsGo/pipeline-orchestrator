@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { dataDir } from './paths.js';
+import type { DataScopeRule } from './rbac/policy.js';
+import { detectRestrictedOutboxContent } from './rbac/guard.js';
 
 /**
  * 出件箱：会话要交给人的文件（xlsx / csv / 截图…）写到这里，编排器结束后代为上传发进群/话题。
@@ -131,7 +133,12 @@ export function blockReasonForOutboxName(name: string): string | null {
  * - 非白名单类型、隐藏/临时探针文件、含敏感凭据内容 → 列进 blocked（内部日志拦截并销毁，不刷群通知）
  * - 合法交付物但为空文件或超过大小上限 → 列进 skipped（提示用户未能发出）
  */
-export function collectOutbox(dir: string, maxBytes = OUTBOX_MAX_BYTES): OutboxCollection {
+export function collectOutbox(
+  dir: string,
+  maxBytesOrOpts: number | { maxBytes?: number; restrictedScopes?: DataScopeRule[] } = OUTBOX_MAX_BYTES,
+): OutboxCollection {
+  const maxBytes = typeof maxBytesOrOpts === 'number' ? maxBytesOrOpts : (maxBytesOrOpts.maxBytes ?? OUTBOX_MAX_BYTES);
+  const restrictedScopes = typeof maxBytesOrOpts === 'object' ? (maxBytesOrOpts.restrictedScopes ?? []) : [];
   const files: string[] = [];
   const skipped: string[] = [];
   const blocked: string[] = [];
@@ -159,10 +166,18 @@ export function collectOutbox(dir: string, maxBytes = OUTBOX_MAX_BYTES): OutboxC
       continue;
     }
     try {
-      const secretReason = detectOutboxSecretContent(readSampleForSecretScan(f, st.size));
+      const sample = readSampleForSecretScan(f, st.size);
+      const secretReason = detectOutboxSecretContent(sample);
       if (secretReason) {
         blocked.push(`${name}（${secretReason}）`);
         continue;
+      }
+      if (restrictedScopes.length) {
+        const restricted = detectRestrictedOutboxContent(sample, restrictedScopes);
+        if (restricted) {
+          blocked.push(`${name}（命中受限数据域「${restricted.label}」字段 ${restricted.column}）`);
+          continue;
+        }
       }
     } catch {
       blocked.push(`${name}（内容安全扫描读取失败）`);

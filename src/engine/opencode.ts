@@ -1,5 +1,5 @@
 import type { Engine, TextResult } from './types.js';
-import type { ClaudeJsonOpts, RunOutcome, TextRunOpts } from '../runner.js';
+import { filterPipelineEnv, type ClaudeJsonOpts, type RunOutcome, type TextRunOpts } from '../runner.js';
 import { runProcess, type ProcessResult } from './process.js';
 import { CliExecutionError } from './errors.js';
 import { PLAYWRIGHT_MCP } from './e2e.js';
@@ -132,7 +132,7 @@ async function execute(opts: TextRunOpts, structuredSchema?: unknown): Promise<{
   if (structuredSchema !== undefined) pinned.agents[executor].system += `\nReturn the task's actual result as a single JSON object. The following is a SCHEMA describing the result, not the result itself. Never echo schema keywords such as properties or required as your answer. Populate the required result fields using the requested or observed values. Result schema: ${JSON.stringify(structuredSchema)}`;
   const content = { ...inherited, ...pinned, agents: { ...inherited.agents, ...pinned.agents }, skills: [...(inherited.skills || []), ...pinned.skills],
     mcp: { ...inherited.mcp, servers: { ...inherited.mcp?.servers, ...pinned.mcp?.servers } } };
-  const env = { ...process.env, PWD: opts.cwd, OPENCODE_CONFIG_CONTENT: JSON.stringify(content) };
+  const env = { ...process.env, ...filterPipelineEnv(opts.extraEnv), PWD: opts.cwd, OPENCODE_CONFIG_CONTENT: JSON.stringify(content) };
   const args = ['run', '--standalone', '--format', 'json', '--agent', executor,
     ...(opts.model && opts.model !== '@cli-default' ? ['--model', opts.model] : []),
     ...(opts.resumeSessionId ? ['--session', opts.resumeSessionId] : [])];

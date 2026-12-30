@@ -281,6 +281,234 @@
     $('#anRefresh').onclick = () => analytics();
   }
 
+  // ---------- 权限管控（RBAC + 可选日预算） ----------
+  const RBAC_ROLE_CN = {
+    admin: '管理员（全权限）',
+    developer: '研发 / 项目负责人',
+    operator: '业务运营',
+    viewer: '受限访客',
+  };
+  const RBAC_MODE_CN = {
+    off: '关闭（全放行）',
+    audit: '影子审计（仅记录不拦截）',
+    enforced: '强制拦截',
+  };
+  const RBAC_STAGE_CN = { command: '指令', project: '项目', scope: '敏感域', budget: '日预算', outbox: '出件箱' };
+  const RBAC_OUTCOME_CLS = { denied: 'bad', 'shadow-allow': 'warn', 'outbox-blocked': 'bad' };
+  const RBAC_OUTCOME_CN = { denied: '已拦截', 'shadow-allow': '影子命中', 'outbox-blocked': '出件箱拦截' };
+
+  async function rbac() {
+    const res = await api('/api/rbac');
+    let cfg = structuredClone(res.configuration);
+    const projectsList = res.projects || [];
+    const people = res.people || [];
+    const audit = res.audit || [];
+    const peopleById = new Map(people.map((p) => [p.openId, p.name || p.openId]));
+
+    const draw = () => {
+      const scopeChips = (u, idx) => cfg.scopes.map((s) => {
+        const checked = (u.allowedScopes || []).includes(s.id);
+        return `<label class="rbac-chip"><input type="checkbox" data-u-scope="${idx}" data-sid="${esc(s.id)}" ${checked ? 'checked' : ''} ${u.role === 'admin' ? 'disabled checked' : ''}>${esc(s.label)}</label>`;
+      }).join('');
+
+      const projectChips = (u, idx) => {
+        const all = u.allowedProjects === '*';
+        const selected = Array.isArray(u.allowedProjects) ? u.allowedProjects : [];
+        return `<label class="rbac-chip"><input type="checkbox" data-u-proj-all="${idx}" ${all ? 'checked' : ''}>全部</label>` +
+          (all ? '' : projectsList.map((pr) => `<label class="rbac-chip"><input type="checkbox" data-u-proj="${idx}" data-pid="${esc(pr.alias)}" ${selected.includes(pr.alias) ? 'checked' : ''}>${esc(pr.alias)}</label>`).join(''));
+      };
+
+      const userRows = cfg.users.length
+        ? cfg.users.map((u, i) => `<tr>
+            <td>
+              <input type="text" data-u-name="${i}" value="${esc(u.name || '')}" placeholder="姓名备注">
+              <div class="mono muted small" style="margin-top:.2rem">${esc(u.openId)}</div>
+            </td>
+            <td>
+              <select data-u-role="${i}">
+                ${Object.entries(RBAC_ROLE_CN).map(([k, lbl]) => `<option value="${k}" ${u.role === k ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
+              </select>
+            </td>
+            <td><div class="rbac-chips">${projectChips(u, i)}</div></td>
+            <td><div class="rbac-chips">${scopeChips(u, i)}</div></td>
+            <td>
+              <input type="number" min="0.01" step="0.5" data-u-budget="${i}" value="${u.dailyBudgetUsd ?? ''}" placeholder="跟随全局" ${u.unlimitedBudget || u.role === 'admin' ? 'disabled' : ''}>
+              <label class="rbac-chip" style="margin-top:.25rem"><input type="checkbox" data-u-unlimited="${i}" ${u.unlimitedBudget || u.role === 'admin' ? 'checked' : ''} ${u.role === 'admin' ? 'disabled' : ''}>不限额</label>
+            </td>
+            <td>
+              <div class="row" style="gap:.4rem">
+                <label class="rbac-chip"><input type="checkbox" data-u-enabled="${i}" ${u.enabled !== false ? 'checked' : ''}>启用</label>
+                <button type="button" class="danger" data-u-del="${i}">移除</button>
+              </div>
+            </td>
+          </tr>`).join('')
+        : '<tr><td colspan="6" class="muted">暂未登记专属成员，所有群成员按「默认角色」与「全局默认日限额」执行。</td></tr>';
+
+      const scopeCards = cfg.scopes.map((s, i) => `<div class="card">
+        <div class="row between" style="margin-bottom:.6rem">
+          <div class="row" style="gap:.5rem"><label class="rbac-chip"><b>${esc(s.label)}</b></label><code class="muted small">${esc(s.id)}</code></div>
+          <label class="rbac-chip"><input type="checkbox" data-s-enabled="${i}" ${s.enabled ? 'checked' : ''}>启用</label>
+        </div>
+        ${s.description ? `<p class="muted small" style="margin:0 0 .6rem">${esc(s.description)}</p>` : ''}
+        <label class="small muted">前置意图拦截正则（每行一条）</label>
+        <textarea class="mono" rows="2" data-s-intent="${i}">${esc((s.intentPatterns || []).join('\n'))}</textarea>
+        <label class="small muted" style="display:block;margin-top:.55rem">出件箱受限列名（逗号或换行分隔）</label>
+        <textarea class="mono" rows="2" data-s-cols="${i}">${esc((s.blockedColumns || []).join(', '))}</textarea>
+        <div class="row" style="margin-top:.55rem;gap:.5rem">
+          <label class="small muted" style="white-space:nowrap">DB Profile（可选）</label>
+          <input type="text" class="mono" data-s-db="${i}" value="${esc(s.dbProfile || '')}" placeholder="如 readonly_finance">
+        </div>
+      </div>`).join('');
+
+      const auditRows = audit.length
+        ? audit.map((a) => `<tr>
+            <td class="muted small" style="white-space:nowrap">${esc(fmtTs(a.at))}</td>
+            <td>${pill(RBAC_OUTCOME_CN[a.outcome] || a.outcome, RBAC_OUTCOME_CLS[a.outcome])}</td>
+            <td><div>${esc(peopleById.get(a.sender) || a.sender)}</div><div class="mono muted small">${esc(a.sender)}</div></td>
+            <td>${esc(a.project || '—')}</td>
+            <td>${esc(RBAC_STAGE_CN[a.stage] || a.stage)} · <code class="small">${esc(a.rule)}</code></td>
+            <td><div class="clip">${esc(a.excerpt || '')}</div></td>
+            <td>${cfg.users.some((u) => u.openId === a.sender) ? '<span class="muted small">已登记</span>' : `<button type="button" data-audit-add="${esc(a.sender)}">+ 授权</button>`}</td>
+          </tr>`).join('')
+        : '<tr><td colspan="7" class="muted">暂无权限拦截或影子审计记录。</td></tr>';
+
+      const peopleOpts = ['<option value="">从群成员中选择…</option>']
+        .concat(people.filter((p) => !cfg.users.some((u) => u.openId === p.openId)).map((p) => `<option value="${esc(p.openId)}">${esc(p.name ? `${p.name}（${p.openId}）` : p.openId)}</option>`))
+        .join('');
+
+      main.innerHTML = `
+        <div class="head"><h1>权限管控（RBAC）</h1><span class="aside">版本 v${cfg.revision}${cfg.updatedAt ? ` · 更新于 ${esc(fmtTs(cfg.updatedAt))}` : ''} · 保存后 daemon 秒级热生效</span></div>
+        <section class="sec"><h2>全局策略</h2>
+          <div class="card">
+            <div class="form">
+              <label for="rbacMode">运行模式</label>
+              <select id="rbacMode">${Object.entries(RBAC_MODE_CN).map(([k, lbl]) => `<option value="${k}" ${cfg.mode === k ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}</select>
+              <div class="desc">推荐先切「影子审计」观察 1～2 天确认无误判，再切「强制拦截」。默认「关闭」对老部署零影响。</div>
+              <label for="rbacDefaultRole">未登记成员默认角色</label>
+              <select id="rbacDefaultRole">${Object.entries(RBAC_ROLE_CN).map(([k, lbl]) => `<option value="${k}" ${cfg.defaultRole === k ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}</select>
+              <label for="rbacDefaultBudget">全局默认单人日限额（USD）</label>
+              <input id="rbacDefaultBudget" type="number" min="0.01" step="1" value="${cfg.defaultDailyBudgetUsd ?? ''}" placeholder="留空表示不限额">
+              <div class="desc">仅限制消耗大模型额度的交互提问（北京时间 00:00 清零），不中断在跑任务，快捷报表与转需求/报故障永远可用。</div>
+              <label for="rbacDefaultDb">默认 DB Profile（可选）</label>
+              <input id="rbacDefaultDb" class="mono" type="text" value="${esc(cfg.defaultDbProfile || '')}" placeholder="如 readonly_public">
+            </div>
+          </div>
+        </section>
+        <section class="sec"><h2>成员专属授权</h2>
+          <div class="card" style="margin-bottom:.75rem">
+            <div class="row" style="gap:.6rem">
+              <select id="rbacPickPerson" style="width:auto;min-width:16rem">${peopleOpts}</select>
+              <input id="rbacManualOpenId" class="mono" type="text" style="width:auto;min-width:16rem" placeholder="或直接输入 open_id（ou_xxx）">
+              <button type="button" id="rbacAddUser">+ 添加成员</button>
+            </div>
+            ${res.peopleNote ? `<p class="muted small" style="margin:.45rem 0 0">${esc(res.peopleNote)}</p>` : ''}
+          </div>
+          <div class="wrap"><table><thead><tr><th style="width:13rem">成员</th><th style="width:10.5rem">角色</th><th style="width:11rem">可访问项目</th><th>特批放行敏感域</th><th style="width:9.5rem">个人日限额</th><th style="width:9rem">操作</th></tr></thead><tbody>${userRows}</tbody></table></div>
+        </section>
+        <section class="sec">
+          <div class="row between" style="margin-bottom:.6rem"><h2 style="margin:0">敏感数据域规则（${cfg.scopes.length} 组）</h2><button type="button" id="rbacAddScope">+ 新增自定义域</button></div>
+          <div class="cards">${scopeCards}</div>
+        </section>
+        <section class="sec"><h2>近期权限审计台账（${audit.length}）</h2>
+          <div class="wrap"><table class="fixed"><colgroup><col style="width:10.5rem"><col style="width:6.2rem"><col style="width:12rem"><col style="width:7.5rem"><col style="width:13rem"><col><col style="width:6.2rem"></colgroup>
+          <thead><tr><th>时间</th><th>结果</th><th>提问人</th><th>项目</th><th>命中规则</th><th>请求摘要</th><th>快捷操作</th></tr></thead><tbody>${auditRows}</tbody></table></div>
+        </section>
+        <div class="savebar"><button type="button" class="primary" id="rbacSave">保存权限策略</button><button type="button" id="rbacReload">放弃改动并刷新</button><span class="muted small">保存后无需重启 daemon，下一条消息立即生效</span></div>
+      `;
+
+      $('#rbacMode').onchange = (e) => { cfg.mode = e.target.value; };
+      $('#rbacDefaultRole').onchange = (e) => { cfg.defaultRole = e.target.value; };
+      $('#rbacDefaultBudget').oninput = (e) => { cfg.defaultDailyBudgetUsd = e.target.value === '' ? null : Number(e.target.value); };
+      $('#rbacDefaultDb').oninput = (e) => { cfg.defaultDbProfile = e.target.value.trim() || undefined; };
+
+      $('#rbacAddUser').onclick = () => {
+        const oid = ($('#rbacManualOpenId').value || $('#rbacPickPerson').value || '').trim();
+        if (!oid) return toast('请先选择群成员或输入 open_id', true);
+        if (cfg.users.some((u) => u.openId === oid)) return toast('该成员已在授权表中', true);
+        cfg.users.push({
+          openId: oid,
+          name: peopleById.get(oid) && peopleById.get(oid) !== oid ? peopleById.get(oid) : '',
+          role: cfg.defaultRole || 'operator',
+          allowedProjects: '*',
+          allowedScopes: [],
+          dailyBudgetUsd: null,
+          unlimitedBudget: false,
+          enabled: true,
+        });
+        draw();
+      };
+      $('#rbacAddScope').onclick = () => {
+        const id = `custom_${cfg.scopes.length + 1}`;
+        cfg.scopes.push({ id, label: `自定义敏感域 ${cfg.scopes.length + 1}`, enabled: true, intentPatterns: [], blockedColumns: [] });
+        draw();
+      };
+
+      main.querySelectorAll('[data-u-name]').forEach((el) => { el.oninput = () => { cfg.users[Number(el.dataset.uName)].name = el.value; }; });
+      main.querySelectorAll('[data-u-role]').forEach((el) => { el.onchange = () => { cfg.users[Number(el.dataset.uRole)].role = el.value; draw(); }; });
+      main.querySelectorAll('[data-u-budget]').forEach((el) => { el.oninput = () => { cfg.users[Number(el.dataset.uBudget)].dailyBudgetUsd = el.value === '' ? null : Number(el.value); }; });
+      main.querySelectorAll('[data-u-unlimited]').forEach((el) => {
+        el.onchange = () => {
+          const u = cfg.users[Number(el.dataset.uUnlimited)];
+          u.unlimitedBudget = el.checked;
+          if (el.checked) u.dailyBudgetUsd = null;
+          draw();
+        };
+      });
+      main.querySelectorAll('[data-u-enabled]').forEach((el) => { el.onchange = () => { cfg.users[Number(el.dataset.uEnabled)].enabled = el.checked; }; });
+      main.querySelectorAll('[data-u-del]').forEach((el) => { el.onclick = () => { cfg.users.splice(Number(el.dataset.uDel), 1); draw(); }; });
+      main.querySelectorAll('[data-u-proj-all]').forEach((el) => {
+        el.onchange = () => {
+          cfg.users[Number(el.dataset.uProjAll)].allowedProjects = el.checked ? '*' : projectsList.map((p) => p.alias);
+          draw();
+        };
+      });
+      main.querySelectorAll('[data-u-proj]').forEach((el) => {
+        el.onchange = () => {
+          const u = cfg.users[Number(el.dataset.uProj)];
+          const set = new Set(Array.isArray(u.allowedProjects) ? u.allowedProjects : []);
+          if (el.checked) set.add(el.dataset.pid); else set.delete(el.dataset.pid);
+          u.allowedProjects = [...set];
+        };
+      });
+      main.querySelectorAll('[data-u-scope]').forEach((el) => {
+        el.onchange = () => {
+          const u = cfg.users[Number(el.dataset.uScope)];
+          const set = new Set(u.allowedScopes || []);
+          if (el.checked) set.add(el.dataset.sid); else set.delete(el.dataset.sid);
+          u.allowedScopes = [...set];
+        };
+      });
+
+      main.querySelectorAll('[data-s-enabled]').forEach((el) => { el.onchange = () => { cfg.scopes[Number(el.dataset.sEnabled)].enabled = el.checked; }; });
+      main.querySelectorAll('[data-s-intent]').forEach((el) => { el.oninput = () => { cfg.scopes[Number(el.dataset.sIntent)].intentPatterns = el.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean); }; });
+      main.querySelectorAll('[data-s-cols]').forEach((el) => { el.oninput = () => { cfg.scopes[Number(el.dataset.sCols)].blockedColumns = el.value.split(/[\r\n,，]+/).map((x) => x.trim()).filter(Boolean); }; });
+      main.querySelectorAll('[data-s-db]').forEach((el) => { el.oninput = () => { cfg.scopes[Number(el.dataset.sDb)].dbProfile = el.value.trim() || undefined; }; });
+      main.querySelectorAll('[data-audit-add]').forEach((el) => {
+        el.onclick = () => {
+          const oid = el.dataset.auditAdd;
+          if (!cfg.users.some((u) => u.openId === oid)) {
+            cfg.users.push({ openId: oid, name: peopleById.get(oid) !== oid ? peopleById.get(oid) : '', role: 'operator', allowedProjects: '*', allowedScopes: [], dailyBudgetUsd: null, unlimitedBudget: false, enabled: true });
+            draw();
+          }
+        };
+      });
+
+      $('#rbacReload').onclick = () => rbac();
+      $('#rbacSave').onclick = async () => {
+        try {
+          const saved = await put('/api/rbac', { revision: cfg.revision, configuration: cfg });
+          cfg = saved;
+          toast(`权限策略已保存（v${saved.revision}），daemon 自动热生效`);
+          draw();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    };
+
+    draw();
+  }
+
   // ---------- 任务 ----------
   // 需处理的排前面：挂起 → 等人工 → 已暂停 → 在跑 → 闭环；同档内最近有动静的在前
   const STATE_RANK = { 挂起: 0, 等人工: 1, 已暂停: 2, 在跑: 3, 闭环: 4 };
@@ -1343,7 +1571,7 @@
     [/^$/, overview], [/^analytics$/, analytics], [/^playground$/, playground], [/^tickets$/, tickets], [/^tickets\/([^/]+)$/, ticket], [/^bugs$/, bugs], [/^bugs\/([^/]+)$/, bug], [/^reqs$/, reqs], [/^reqs\/([^/]+)$/, req],
     [/^docs(?:\/([^/]+)(?:\/([^/]+)(?:\/(.+))?)?)?$/, (a, t, f) => docs(a, t === '-' ? undefined : t, f)],
     [/^output-settings$/, outputSettings], [/^outputs$/, outputs], [/^outputs\/([^/]+)$/, outputDetail],
-    [/^logs$/, logs], [/^env$/, env], [/^projects$/, projects], [/^stages$/, stages], [/^agents$/, agents], [/^restart$/, restart],
+    [/^logs$/, logs], [/^env$/, env], [/^projects$/, projects], [/^stages$/, stages], [/^agents$/, agents], [/^rbac$/, rbac], [/^restart$/, restart],
   ];
   async function route() {
     const h = location.hash.replace(/^#\/?/, '');

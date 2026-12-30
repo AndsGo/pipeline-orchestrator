@@ -14,6 +14,7 @@ export interface AdhocRunEntry {
   costUsd: number;
   turns: number;
   seconds: number;
+  requester?: string;
   headline?: string;
   summary?: string;
   evidence: string[];
@@ -83,6 +84,7 @@ export function parseAdhocMarkdown(content: string, file = ''): AdhocRunEntry | 
   const isError = /^-\s+结果：\*\*会话异常/m.test(content);
   const atMatch = /^-\s+时间：(\S+)/m.exec(content);
   const projectMatch = /^-\s+项目：(.+?)\s*$/m.exec(content);
+  const requesterMatch = /^-\s+提问人：(\S+)/m.exec(content);
   const metricsMatch = /^-\s+成本：([^\n｜|]+)[｜|]轮次：(\d+)[｜|]耗时：(\d+)s/m.exec(content);
 
   const at = atMatch?.[1]?.trim() ?? '';
@@ -111,6 +113,7 @@ export function parseAdhocMarkdown(content: string, file = ''): AdhocRunEntry | 
     costUsd,
     turns,
     seconds,
+    ...(requesterMatch?.[1]?.trim() ? { requester: requesterMatch[1].trim() } : {}),
     ...(parsed?.headline ? { headline: parsed.headline } : {}),
     ...(parsed?.summary ? { summary: parsed.summary } : {}),
     evidence: parsed?.evidence ?? [],

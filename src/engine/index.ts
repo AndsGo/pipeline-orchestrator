@@ -41,7 +41,7 @@ export function engineFor(repo: string | undefined, entry: Entry = 'run', frozen
     return { ...opts, prompt: sharedPrompt(opts.prompt, opts.cwd, noTools ? undefined : opts.pluginDir), model: snapshot.model,
       tools: noTools ? '' : snapshot.tools + (snapshot.browser ? ',mcp__playwright' : ''), noTools: noTools || undefined, maxTurns,
       budgetUsd: snapshot.budgetUsd, timeoutMs: snapshot.timeoutMs,
-      effort: snapshot.profile.parameters.effort, credentialRef: snapshot.profile.credentialRef, settingSources: undefined,
+      effort: snapshot.profile.parameters.effort, credentialRef: snapshot.profile.credentialRef, extraEnv: opts.extraEnv, settingSources: undefined,
       constraintMode: snapshot.constraintMode ?? 'strict', windowsSandbox: snapshot.profile.parameters.windowsSandbox,
       claudeRolePolicy: snapshot.profile.cli === 'claude' && entry === 'implement', independentChildProbe: undefined };
   };

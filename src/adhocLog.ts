@@ -42,6 +42,8 @@ export interface AdhocRecord {
   isError: boolean;
   /** claude/codex 会话 id：留痕里有它，哪天指针丢了也能人工 --resume 回去 */
   sessionId?: string;
+  /** 提问人 open_id（可选，供单人日预算统计与审计追踪） */
+  requester?: string;
 }
 
 /** 落盘一条执行记录，返回文件路径（写失败返回 null——留痕失败不能反过来影响执行结果的送达） */
@@ -58,6 +60,7 @@ export function writeAdhocRecord(r: AdhocRecord): string | null {
         `- 结果：${r.isError ? '**会话异常（未正常跑完）**' : '正常完成'}`,
         `- 时间：${r.at}`,
         `- 项目：${r.project}`,
+        ...(r.requester ? [`- 提问人：${r.requester}`] : []),
         ...(r.cli ? [`- CLI：${r.cli}`, `- 模型：${r.model ? `${r.model}${r.modelSource === 'cli' ? '（启动时报告）' : ''}` : (r.modelSource === 'cli' ? '跟随 CLI（未报告实际模型）' : '未报告')}`] : []),
         ...(r.sessionId ? [`- 会话：${r.sessionId}`] : []),
         `- 成本：${formatCost(r.costUsd, r.costStatus)}｜轮次：${r.turns}｜耗时：${r.seconds}s`,

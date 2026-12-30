@@ -273,3 +273,8 @@ body.login form { background: var(--surface); border: 1px solid var(--line); bor
 .an-bar.bad { background: var(--bad); }
 .an-bar.empty { background: var(--surface-2); }
 .an-bar-lbl { font-size: .68rem; color: var(--muted); min-height: .95rem; line-height: 1; white-space: nowrap; }
+
+/* ---------- 权限管控（RBAC） ---------- */
+.rbac-chips { display: flex; flex-wrap: wrap; gap: .3rem .65rem; align-items: center; }
+.rbac-chip { display: inline-flex; align-items: center; gap: .28rem; font-size: .82rem; white-space: nowrap; cursor: pointer; }
+.rbac-chip input[type="checkbox"] { width: auto; margin: 0; }

@@ -20,6 +20,8 @@ import { getThread, type ThreadRec } from '../threads.js';
 import { handleBug } from './bugFlow.js';
 import { isExplicitMutationRequest } from './adhoc.js';
 import type { DaemonContext } from './context.js';
+import { readRbacConfiguration, resolvePrincipal } from '../rbac/policy.js';
+import { appendRbacAudit } from '../rbac/guard.js';
 import { startReq } from './reqFlow.js';
 
 /**
@@ -250,6 +252,25 @@ export async function handleOutputEscalation(
   const record = readOutputRecord(value.key);
   if (!record || record.stage !== 'answer' || !record.chatId || !record.messageId) return 'denied';
   if (record.chatId !== context?.chatId || record.messageId !== context?.messageId) return 'denied';
+  const rbacCfg = readRbacConfiguration();
+  if (rbacCfg.mode === 'enforced') {
+    const proj = resolveProject(ctx.projects, record.project);
+    const principal = resolvePrincipal(operator, proj, rbacCfg);
+    if (principal.role === 'viewer') {
+      appendRbacAudit({
+        at: new Date().toISOString(),
+        mode: 'enforced',
+        outcome: 'denied',
+        sender: operator,
+        role: principal.role,
+        ...(record.project ? { project: record.project } : {}),
+        stage: 'command',
+        rule: `escalate:${value.target}`,
+        excerpt: record.title.slice(0, 120),
+      });
+      return 'denied';
+    }
+  }
   if (record.escalatedTo) {
     return outputCards(record, record.level)[0];
   }

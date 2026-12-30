@@ -162,6 +162,7 @@ export interface ComposeAdhocPromptParams {
   slashRisks: string[];
   commandText: string;
   freshnessHint: string;
+  rbacRestriction?: string;
 }
 
 /** 组装单次执行发送给引擎的完整提示词（在线表说明、出件箱、只读护栏、新鲜度与 JSON 输出约束） */
@@ -188,6 +189,6 @@ export function composeAdhocPrompt(p: ComposeAdhocPromptParams): string {
   const nudge = reqNudgeFor(p.rootId, { skipInterviewPrompt: Boolean(p.req && p.core.includes('## 要填满的槽位')) });
   if (p.req || hasReq) return `${nudge}\n\n## 本轮输入材料（不是技能调用指令）\n${p.core}`;
 
-  const generic = `${p.core}${nudge}\n\n${sheetLine}（${outboxPromptLine(p.outbox)}\n${scratchPromptLine(p.scratch)}）\n\n（结果会按用户选择的档位发到中文业务群，请全程用中文回复；若有需要用户决定的待拍板问题，必须全部写入 JSON 的 actions / reqOptions（详细选项可补充在 detail 内），严禁在 \`\`\`output-result JSON 围栏外附加任何正文、问题列表或寒暄（围栏外文字不会显示在飞书卡片上）。你运行在无人值守环境：没有权限提示可点，工具不可用就是不可用——做不到的事直接说做不到，并给出替代路径。你没有 Edit/Write 工具，本会话与后续续聊都不会获得写权限，也不要用 Bash 改写仓库文件绕过限制——不要向用户提出「授予写入权限」这类不存在的选项；${reqGuidance}**不要把长任务放到后台然后结束会话**——你一结束就没人会「回来汇报」，出件箱目录也会被清理，后台进程的产物会丢；长任务在本会话内跑完并把产物写进出件箱，跑不完就分批：先交付已完成的部分，并明确告诉用户下一句说什么可以接着跑。${p.freshnessHint ? `\n${p.freshnessHint}` : ''}${readOnlyGuard ? `\n${readOnlyGuard}` : ''}）`;
+  const generic = `${p.core}${nudge}\n\n${sheetLine}（${outboxPromptLine(p.outbox)}\n${scratchPromptLine(p.scratch)}）\n\n（结果会按用户选择的档位发到中文业务群，请全程用中文回复；若有需要用户决定的待拍板问题，必须全部写入 JSON 的 actions / reqOptions（详细选项可补充在 detail 内），严禁在 \`\`\`output-result JSON 围栏外附加任何正文、问题列表或寒暄（围栏外文字不会显示在飞书卡片上）。你运行在无人值守环境：没有权限提示可点，工具不可用就是不可用——做不到的事直接说做不到，并给出替代路径。你没有 Edit/Write 工具，本会话与后续续聊都不会获得写权限，也不要用 Bash 改写仓库文件绕过限制——不要向用户提出「授予写入权限」这类不存在的选项；${reqGuidance}**不要把长任务放到后台然后结束会话**——你一结束就没人会「回来汇报」，出件箱目录也会被清理，后台进程的产物会丢；长任务在本会话内跑完并把产物写进出件箱，跑不完就分批：先交付已完成的部分，并明确告诉用户下一句说什么可以接着跑。${p.freshnessHint ? `\n${p.freshnessHint}` : ''}${p.rbacRestriction ? `\n${p.rbacRestriction}` : ''}${readOnlyGuard ? `\n${readOnlyGuard}` : ''}）`;
   return `${generic}\n\n${composeOutputInstructions()}\n内部工具名称、调用参数和交接说明仅留在执行日志，不默认放进业务摘要或详情。`;
 }
