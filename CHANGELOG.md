@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-30
+
+Phase 3B（提问人级数据权限与可选单人日预算）：基于「零锁死渐进启用 + 三道纵深硬防线 + Web 控制台热配置」，为多团队与高敏数据源接入建立 Per-User RBAC 治理体系：
+
+### 新增
+- **提问人级数据权限与可选单人日预算（Per-User RBAC）**（`src/rbac/policy.ts`、`src/rbac/guard.ts`、`src/__tests__/rbac.test.ts`）：
+  - `data/rbac.json` 乐观锁热配置（`mtimeMs` 缓存，控制台保存后 daemon 秒级自动生效，无需重启）；
+  - 三档运行模式：`off`（默认全放行，零锁死兼容老部署与开源开箱）→ `audit`（影子审计，只记日志不拦截）→ `enforced`（强制拦截）；
+  - 四档预设角色：`admin` / `developer`（`project.owner` 自动继承该项目至少 `developer` 权限）/ `operator`（默认）/ `viewer`；
+  - 内置 5 组可独立启停与编辑词条的跨境业务敏感数据域模板：`finance_cost`（采购成本与毛利）、`fund_settlement`（店铺资金与回款账户）、`supplier_directory`（核心供应商名录与寻源）、`pii_contact`（买家与供应商隐私联系方式）、`hr_compensation`（薪资与人事绩效）；
+  - 可选两级 `dailyBudgetUsd` 单人日预算上限（留空 = 不限额，`unlimitedBudget` / `admin` 免限额；仅在发起新大模型提问前校验，快捷报表、`展开依据`、`/list`、`/status` 等免费功能永远放行，且绝不中途掐断在跑任务）。
+- **三道纵深硬防线与全链路挂钩**（`src/daemon/handlers/index.ts`、`src/daemon/handlers/run.ts`、`src/daemon/adhoc.ts`、`src/daemon/runOrchestrator.ts`、`src/daemon/promptAssembly.ts`、`src/daemon/resultDelivery.ts`、`src/daemon/businessRoute.ts`、`src/outbox.ts`、`src/shortcuts.ts`、`src/runner.ts`、`src/engine/codex.ts`、`src/engine/opencode.ts`、`src/engine/index.ts`、`src/adhocLog.ts`、`src/suggestShortcuts.ts`）：
+  - 第 1 道：`0ms / 0 Token` 前置确定性硬闸门（指令 → 项目 → 敏感域意图 → 当日累计成本）；
+  - 第 2 道：三引擎安全白名单 `PIPELINE_*` 环境变量透传（预留 OS/DB 级分域账号钩子）与 `enforced` 提示词禁区声明；
+  - 第 3 道：出件箱导出文件扫描未授权物理列名（如 `standard_price`、`bank_account`），命中即静默销毁不发群并写入 `data/rbac-audit.jsonl`；同时补齐 `adhoc` 留痕的 `requester` 字段。
+- **Web 控制台 `#/rbac`（「权限管控」）可视化管理**（`src/console/routes.ts`、`web/index.html`、`web/app.js`、`web/style.css`、`src/__tests__/web.test.ts`）：新增受登录态保护的 `GET / PUT /api/rbac`（乐观锁 `409` / 校验错误 `400`），支持联动群成员下拉一键授权、编辑 5 组内置与自定义敏感域、以及在近期审计台账一键「+ 授权」。
+
 ## [0.14.0] — 2026-12-29
 
 Phase 3A（业务效率与成本可观测大盘）：在 `:8377` Web 控制台上线只读业务效率与成本大盘（`#/analytics`），并同步提升高频慢查询推荐器的去噪信噪比：
